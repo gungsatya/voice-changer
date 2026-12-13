@@ -337,3 +337,9 @@ def test_engine_unload_resets_compiled_graphs(monkeypatch):
     eng._model = object()
     eng.unload()
     assert resets == [1] and eng._model is None
+
+
+def test_split_attaches_punctuation_only_pieces():
+    assert split_sentences("Om Swastyastu. ... Suksma!\n—\n\"") == ["Om Swastyastu. ...", "Suksma! — \""]
+    assert split_sentences("... Rahajeng semeng.") == ["Rahajeng semeng."]
+    assert split_sentences("Ada 2 kalimat. 3.") == ["Ada 2 kalimat.", "3."]  # digits are speakable

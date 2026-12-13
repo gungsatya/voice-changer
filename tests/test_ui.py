@@ -242,3 +242,58 @@ def test_resume_disabled_without_latest(trainable):
     storage.write_json(d / "run.json", {"run": "run_001", "status": "stopped", "pid": None, "num_iters": 50})
     *_, resume_b = ui.train_view(trainable)
     assert resume_b["interactive"] is False
+
+
+def test_drive_errors_are_friendly(fakes, monkeypatch):
+    def broken(*a, **k):
+        raise OSError(107, "Transport endpoint is not connected")
+
+    monkeypatch.setattr(profiles, "update_segment", broken)
+    with pytest.raises(gr.Error, match="Google Drive tidak bisa dibaca/ditulis.*Transport endpoint"):
+        ui.h_save_text("Bli_Made", 1, "teks")
+
+
+def test_project_summary_next_steps(trainable):
+    ui.h_create_project("pidato1", trainable, "Om Swastyastu. Suksma.")
+    md = ui.project_summary("pidato1")
+    assert "Belum ada checkpoint" in md and "Generate semua kalimat" in md
+    ui.h_generate_all("pidato1", 0, progress=no_progress)
+    assert "centang **OK**" in ui.project_summary("pidato1")
+    ui.h_set_ok("pidato1", 1, True)
+    ui.h_set_ok("pidato1", 2, True)
+    assert "Semua kalimat OK" in ui.project_summary("pidato1")
+    assert "Latih (run baru)" in ui.train_data_summary(trainable)  # enough data, no run yet
+
+
+def test_launch_auth_from_password(monkeypatch):
+    seen = {}
+
+    class FakeApp:
+        def queue(self, **k):
+            return self
+
+        def launch(self, **k):
+            seen.update(k)
+
+    monkeypatch.setattr(ui, "build_app", lambda: FakeApp())
+    ui.launch(password="rahasia")
+    assert seen["auth"] == ("bali", "rahasia")
+    ui.launch()
+    assert seen["auth"] is None
+    from balivoice import __main__ as cli
+    monkeypatch.setenv("BALIVOICE_PASSWORD", "dariEnv")
+    monkeypatch.setattr(sys, "argv", ["balivoice"])
+    cli.main()
+    assert seen["auth"] == ("bali", "dariEnv")
+
+
+def test_use_toggle_refreshes_summary_wiring(fakes, tmp_path):
+    ui.h_create_profile("Bli_Made", "", str(make_wav(tmp_path / "p.wav")))
+    ui.h_segment("Bli_Made", 0, False, progress=no_progress)
+    ui.h_transcribe("Bli_Made", 0, progress=no_progress)
+    demo = ui.build_app()
+    # the per-row listeners live inside @gr.render; the shared refresh helper must exist and be wired
+    fns = {f.name for f in demo.fns.values()}
+    assert "refresh_profile_panels" in fns
+    md, ref_md, ref_audio = ui.refresh_profile_panels("Bli_Made")
+    assert "Bli_Made" in md and ref_audio

@@ -51,6 +51,9 @@ def _friendly(fn):
             raise
         except (ValueError, RuntimeError) as e:
             raise gr.Error(str(e)) from e
+        except OSError as e:  # Drive FUSE disconnects surface as OSError (e.g. errno 107)
+            raise gr.Error("Google Drive tidak bisa dibaca/ditulis — pastikan Drive masih terhubung "
+                           f"(jalankan ulang sel 2), lalu coba lagi. ({e.strerror or e})") from e
 
     return inner
 
@@ -106,10 +109,22 @@ def project_summary(name) -> str:
         return "Pilih proyek, atau buat proyek baru dari teks pidato."
     p = projects.load_project(name)
     st = [s["status"] for s in p["sentences"]]
-    return (
-        f"**{name}** · profil {p['profile']} · {len(st)} kalimat · "
-        f"{st.count('pending')} belum · {st.count('generated')} sudah · {st.count('ok')} OK"
-    )
+    lines = [f"**{name}** · profil {p['profile']} · {len(st)} kalimat · "
+             f"{st.count('pending')} belum · {st.count('generated')} sudah · {st.count('ok')} OK"]
+    if not training.checkpoints(p["profile"]):
+        lines.append("Belum ada checkpoint — latih dulu di langkah 2, atau generate tanpa LoRA.")
+    if "pending" in st:
+        lines.append("Langkah berikutnya: **Generate semua kalimat**.")
+    elif "generated" in st:
+        lines.append("Dengarkan tiap kalimat, **Ulang** yang kurang pas, centang **OK**, lalu **Gabungkan**.")
+    else:
+        lines.append("Semua kalimat OK — tekan **Gabungkan → WAV**.")
+    return "  \n".join(lines)
+
+
+def refresh_profile_panels(name):
+    """Profile summary + reference panel, re-read from Drive after any segment edit."""
+    return profile_summary(name), *reference_view(name)
 
 
 # ---------- profile handlers ----------
@@ -245,8 +260,11 @@ def train_data_summary(name) -> str:
     if len(segs) < training.MIN_SEGMENTS or secs < training.MIN_SECONDS:
         line += (f"  \n⚠️ Belum cukup untuk dilatih — minimal {training.MIN_SEGMENTS} segmen dan 3 menit "
                  "yang dipakai dan bertranskrip (langkah 1).")
-    elif secs < MIN_TRAIN_S:
-        line += "  \nBisa dilatih, tetapi data di bawah 5 menit — hasilnya bisa kurang baik."
+    else:
+        if secs < MIN_TRAIN_S:
+            line += "  \nBisa dilatih, tetapi data di bawah 5 menit — hasilnya bisa kurang baik."
+        if not training.list_runs(name):
+            line += "  \nLangkah berikutnya: atur iterasi lalu tekan **Latih (run baru)**."
     return line
 
 
@@ -454,9 +472,10 @@ def build_app() -> gr.Blocks:
                             with gr.Column(scale=1, min_width=120):
                                 use = gr.Checkbox(s["use"], label="Pakai", interactive=True)
                                 ref = gr.Button("Jadikan referensi", size="sm")
-                        txt.blur(lambda t, sid=sid: h_save_text(name, sid, t), txt, None)
-                        use.input(lambda u, sid=sid: h_set_use(name, sid, u), use, None).then(
-                            profile_summary, profile_dd, prof_md)
+                        txt.blur(lambda t, sid=sid: h_save_text(name, sid, t), txt, None).success(
+                            refresh_profile_panels, profile_dd, [prof_md, ref_md, ref_audio])
+                        use.input(lambda u, sid=sid: h_set_use(name, sid, u), use, None).success(
+                            refresh_profile_panels, profile_dd, [prof_md, ref_md, ref_audio])
                         ref.click(lambda tk, sid=sid: h_set_ref(name, sid, tk), seg_tick, seg_tick)
                     with gr.Row():
                         prev_b = gr.Button("← Sebelumnya", size="sm", interactive=page > 0)
@@ -575,7 +594,7 @@ def build_app() -> gr.Blocks:
                     after=(lambda n: (*on_profile(n), False), profile_dd, [*prof_outputs, reseg]))
         _busy_chain(asr_btn, "Buat draf transkrip", "Mentranskripsi…", h_transcribe, [profile_dd, seg_tick],
                     seg_tick, [prof_md], after=(on_profile, profile_dd, prof_outputs))
-        seg_tick.change(lambda n: (profile_summary(n), *reference_view(n)), profile_dd, [prof_md, ref_md, ref_audio])
+        seg_tick.change(refresh_profile_panels, profile_dd, [prof_md, ref_md, ref_audio])
 
         proj_btn.click(h_create_project, [proj_name, profile_dd, proj_text], [project_dd, proj_md])
         project_dd.change(lambda n: (project_summary(n), 0, *h_project_settings(n), None, ""),
@@ -614,11 +633,13 @@ def build_app() -> gr.Blocks:
     return demo
 
 
-def launch(share: bool = False, port: int = 7860):
+def launch(share: bool = False, port: int = 7860, password: str | None = None):
+    """With a password, the (public) link asks for username `bali` + that password."""
     storage.root().mkdir(parents=True, exist_ok=True)
     build_app().queue(default_concurrency_limit=1).launch(
         share=share,
         server_port=port,
+        auth=("bali", password) if password else None,
         theme=THEME,
         css=CSS,
         allowed_paths=[str(storage.root())],

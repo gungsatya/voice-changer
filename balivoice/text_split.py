@@ -31,11 +31,19 @@ def _shorten(sentence: str, max_chars: int) -> list[str]:
     return out
 
 
+_SPEAKABLE = re.compile(r"\w")
+
+
 def split_sentences(text: str, max_chars: int = 200) -> list[str]:
     out: list[str] = []
     for line in (text or "").splitlines():
         for sent in _SENT_END.split(line.strip()):
             sent = " ".join(sent.split())
-            if sent:
-                out.extend(_shorten(sent, max_chars))
+            if not sent:
+                continue
+            if not _SPEAKABLE.search(sent):  # "…", "—", quotes: nothing to say, keep with previous
+                if out:
+                    out[-1] = f"{out[-1]} {sent}"
+                continue
+            out.extend(_shorten(sent, max_chars))
     return out
