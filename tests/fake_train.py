@@ -49,6 +49,8 @@ cur = {"step": start}
 
 def on_signal(signum, frame):
     print(f"Signal {signum} received. Saving checkpoint at step {cur['step']} ...", file=sys.stderr)
+    if os.environ.get("FAKE_TRAIN_SAVE_CRASH") == "1":  # e.g. OOM while saving the stop checkpoint
+        os._exit(1)
     ckpt(cur["step"])
     os._exit(0)
 

@@ -141,6 +141,18 @@ def _alive(pid) -> bool:
         return True
 
 
+def _run_alive(d: Path, pid) -> bool:
+    """The run's trainer is alive: the pid exists and (where /proc exists) runs this run's config."""
+    if not _alive(pid):
+        return False
+    try:
+        with open(f"/proc/{int(pid)}/cmdline", "rb") as f:
+            args = f.read().decode("utf-8", "replace").split("\0")
+    except OSError:
+        return True
+    return str(d / "config.yaml") in args
+
+
 def _saved_step(d: Path) -> int:
     """Newest saved step: latest/training_state.json, or the newest step_* folder if latest/ is missing
     or half-written (the script rebuilds it with rmtree + copytree, which can fail on Drive)."""
@@ -152,18 +164,19 @@ def _saved_step(d: Path) -> int:
     return max([latest, *_steps(d)])
 
 
-def _tail(path: Path, n: int = LOG_TAIL) -> list[str]:
+def _tail(path: Path, n: int = LOG_TAIL, offset: int = 0) -> list[str]:
+    """Last n non-empty lines of a log, ignoring everything before byte `offset`."""
     if not path.exists():
         return []
     with open(path, "rb") as f:
-        f.seek(max(0, f.seek(0, 2) - 64 * 1024))
+        f.seek(max(offset, f.seek(0, 2) - 64 * 1024))
         lines = f.read().decode("utf-8", "replace").splitlines()
     return [l.rstrip() for l in lines if l.strip()][-n:]
 
 
 def _live_status(d: Path, meta: dict) -> str:
     status = meta.get("status", "stopped")
-    if status == "running" and not _alive(meta.get("pid")):
+    if status == "running" and not _run_alive(d, meta.get("pid")):
         return "finished" if _saved_step(d) >= int(meta.get("num_iters", 0)) else "stopped"
     return status
 
@@ -179,9 +192,12 @@ def run_info(profile: str, run: str) -> dict:
         step, loss = max(step, int(m.group(1)) + 1), float(m.group(2))
     num_iters = int(meta.get("num_iters", step) or step)
     step = min(step, num_iters)
-    if status == "running" and len(logged) >= 2:
-        gap = int(logged[-1][0].group(1)) - int(logged[-2][0].group(1))
-        if gap > 0 and (iv := INTERVAL_RE.search(logged[-1][1])):
+    # only lines of the current process: the first interval after a (re)start also counts model loading
+    fresh = [(m, line) for line in _tail(d / "train.log", 50, int(meta.get("log_offset") or 0))
+             if (m := LOG_RE.search(line))]
+    if status == "running" and len(fresh) >= 2:
+        gap = int(fresh[-1][0].group(1)) - int(fresh[-2][0].group(1))
+        if gap > 0 and (iv := INTERVAL_RE.search(fresh[-1][1])):
             eta = (num_iters - step) * float(iv.group(1)) / gap
     log = d / ("process.log" if status == "failed" else "train.log")
     return {**meta, "run": run, "status": status, "step": step, "num_iters": num_iters, "last_loss": loss,
@@ -193,7 +209,7 @@ def active_run() -> tuple[str, str] | None:
     for profile in profiles.list_profiles():
         for run in list_runs(profile):
             meta = storage.read_json(run_dir(profile, run) / "run.json", {}) or {}
-            if meta.get("status") == "running" and _alive(meta.get("pid")):
+            if meta.get("status") == "running" and _run_alive(run_dir(profile, run), meta.get("pid")):
                 return profile, run
     return None
 
@@ -226,12 +242,14 @@ def _launch(d: Path) -> None:
     prev = _REAPERS.get(str(d))
     if prev is not None:  # the previous process of this run may still be pruning / writing its status
         prev.join(timeout=120)
+    train_log = d / "train.log"
+    offset = train_log.stat().st_size if train_log.exists() else 0
     log = open(d / "process.log", "ab")
     env = {**os.environ, "PYTHONUNBUFFERED": "1"}
     proc = subprocess.Popen(TRAIN_CMD(d / "config.yaml"), stdout=log, stderr=subprocess.STDOUT,
                             stdin=subprocess.DEVNULL, start_new_session=True, env=env, cwd=str(d))
     log.close()
-    meta = _set_meta(d, status="running", pid=proc.pid, exit_code=None, stop_requested=False)
+    meta = _set_meta(d, status="running", pid=proc.pid, exit_code=None, stop_requested=False, log_offset=offset)
 
     def reap():
         code = proc.wait()
@@ -241,7 +259,9 @@ def _launch(d: Path) -> None:
             pass
         done = _saved_step(d) >= int(meta["num_iters"])
         stopped_by_user = bool((storage.read_json(d / "run.json", {}) or {}).get("stop_requested"))
-        if code != 0 and not stopped_by_user:  # e.g. OOM; a SIGINT before the handler exists is not a failure
+        # the trainer exits 0 after saving on SIGINT; -SIGINT means it was still loading the model.
+        # Anything else (e.g. OOM while saving the stop checkpoint) is a failure, stop or not.
+        if code != 0 and not (stopped_by_user and code == -signal.SIGINT):
             status = "failed"
         else:
             status = "finished" if done else "stopped"
@@ -281,8 +301,10 @@ def start_run(profile: str, *, num_iters: int = 500, save_interval: int = 100, l
               r: int = 32, alpha: int = 32, pretrained_path: str | None = None) -> str:
     with _START_LOCK:
         _refuse_if_busy()
+        counter = storage.profile_dir(profile) / "lora" / "last_run.json"
         runs = list_runs(profile)
-        run = f"run_{(int(runs[-1][4:]) + 1 if runs else 1):03d}"
+        last = max(int(runs[-1][4:]) if runs else 0, int((storage.read_json(counter, {}) or {}).get("last", 0)))
+        run = f"run_{last + 1:03d}"  # never reuse a deleted run's number: projects may still point at it
         d = run_dir(profile, run)
         tmp = d.with_name(run + ".tmp")
         shutil.rmtree(tmp, ignore_errors=True)
@@ -302,6 +324,7 @@ def start_run(profile: str, *, num_iters: int = 500, save_interval: int = 100, l
             "learning_rate": float(learning_rate), "r": int(r), "alpha": int(alpha),
             "created_at": time.strftime("%Y-%m-%d %H:%M:%S")})
         os.replace(tmp, d)
+        storage.write_json(counter, {"last": last + 1})
         _launch(d)
         return run
 
@@ -325,7 +348,7 @@ def stop_run(profile: str, run: str) -> None:
     are not signalled (they would print KeyboardInterrupt noise mid-save); the reaper kills them."""
     d = run_dir(profile, run)
     meta = storage.read_json(d / "run.json", {}) or {}
-    if meta.get("status") == "running" and _alive(meta.get("pid")):
+    if meta.get("status") == "running" and _run_alive(d, meta.get("pid")):  # never signal a stranger
         _set_meta(d, stop_requested=True)
         os.kill(int(meta["pid"]), signal.SIGINT)
 

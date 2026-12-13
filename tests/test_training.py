@@ -223,7 +223,7 @@ def _write_run(prof, run="run_001", num_iters=100, status="stopped"):
 
 def test_eta_from_log_intervals(prof):
     d = _write_run(prof, num_iters=100, status="running")
-    sleeper = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(5)"])
+    sleeper = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(5)", str(d / "config.yaml")])
     try:
         storage.write_json(d / "run.json", {**storage.read_json(d / "run.json"), "pid": sleeper.pid})
         (d / "train.log").write_text(
@@ -287,3 +287,66 @@ def test_partial_final_checkpoint_is_not_finished(prof):
     assert training.checkpoints(prof) == ["run_001/step_0000099", "run_001/step_0000050"]
     training._prune(d, 100)
     assert (d / "step_0000099").is_dir()  # the last complete checkpoint survives
+
+
+def test_crash_while_stopping_reads_failed(prof, monkeypatch):
+    monkeypatch.setenv("FAKE_TRAIN_DELAY", "0.05")
+    monkeypatch.setenv("FAKE_TRAIN_SAVE_CRASH", "1")
+    run = training.start_run(prof, num_iters=400, save_interval=100)
+    time.sleep(1.0)
+    training.stop_run(prof, run)
+    assert _wait(prof, run, until=lambda i: i.get("exit_code") is not None)["status"] == "failed"
+
+
+def test_run_numbers_never_reused_after_delete(prof, monkeypatch):
+    monkeypatch.setenv("FAKE_TRAIN_DELAY", "0")
+    first = training.start_run(prof, num_iters=4, save_interval=2)
+    _wait(prof, first)
+    second = training.start_run(prof, num_iters=4, save_interval=2)
+    _wait(prof, second)
+    training.delete_run(prof, second)
+    third = training.start_run(prof, num_iters=4, save_interval=2)
+    _wait(prof, third)
+    assert (first, second, third) == ("run_001", "run_002", "run_003")
+
+
+def test_eta_ignores_log_lines_from_before_resume(prof):
+    d = _write_run(prof, num_iters=100, status="running")
+    old = ("[train] step 30: loss/diff: 0.5, loss/stop: 0.01, lr: 0.0001, epoch: 1.0, grad_norm: 1.0, log interval: 20.00s\n"
+           "[train] step 40: loss/diff: 0.4, loss/stop: 0.01, lr: 0.0001, epoch: 1.2, grad_norm: 1.0, log interval: 30.00s\n")
+    (d / "train.log").write_text(old)
+    sleeper = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(5)", str(d / "config.yaml")])
+    try:
+        storage.write_json(d / "run.json", {**storage.read_json(d / "run.json"), "pid": sleeper.pid,
+                                            "log_offset": len(old.encode())})
+        with open(d / "train.log", "a") as f:  # first interval after resume includes model loading
+            f.write("[train] step 50: loss/diff: 0.3, loss/stop: 0.01, lr: 0.0001, epoch: 1.4, grad_norm: 1.0, log interval: 300.00s\n")
+        assert training.run_info(prof, "run_001")["eta_s"] is None
+        with open(d / "train.log", "a") as f:
+            f.write("[train] step 60: loss/diff: 0.3, loss/stop: 0.01, lr: 0.0001, epoch: 1.6, grad_norm: 1.0, log interval: 30.00s\n")
+        assert training.run_info(prof, "run_001")["eta_s"] == pytest.approx((100 - 61) * 3.0)
+    finally:
+        sleeper.kill()
+        sleeper.wait()
+
+
+def test_launch_records_log_offset(prof, monkeypatch):
+    monkeypatch.setenv("FAKE_TRAIN_DELAY", "0")
+    run = training.start_run(prof, num_iters=4, save_interval=2)
+    _wait(prof, run)
+    size = (training.run_dir(prof, run) / "train.log").stat().st_size
+    meta = storage.read_json(training.run_dir(prof, run) / "run.json")
+    assert meta["log_offset"] == 0 and size > 0
+
+
+def test_reused_pid_of_another_process_is_not_running(prof):
+    # a new Colab VM can hand the old run's pid to an unrelated process
+    d = _write_run(prof, num_iters=100, status="running")
+    other = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(5)"])
+    try:
+        storage.write_json(d / "run.json", {**storage.read_json(d / "run.json"), "pid": other.pid})
+        assert training.run_info(prof, "run_001")["status"] == "stopped"
+        assert training.active_run() is None
+    finally:
+        other.kill()
+        other.wait()

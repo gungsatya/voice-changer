@@ -184,11 +184,13 @@ def h_transcribe(name, tick, progress=gr.Progress()):
 @_friendly
 def h_save_text(name, seg_id, text):
     profiles.update_segment(name, seg_id, text=text)
+    return refresh_profile_panels(name)
 
 
 @_friendly
 def h_set_use(name, seg_id, use):
     profiles.update_segment(name, seg_id, use=use)
+    return refresh_profile_panels(name)
 
 
 @_friendly
@@ -489,10 +491,9 @@ def build_app() -> gr.Blocks:
                             with gr.Column(scale=1, min_width=120):
                                 use = gr.Checkbox(s["use"], label="Pakai", interactive=True)
                                 ref = gr.Button("Jadikan referensi", size="sm")
-                        txt.blur(lambda t, sid=sid: h_save_text(name, sid, t), txt, None).success(
-                            refresh_profile_panels, profile_dd, [prof_md, ref_md, ref_audio])
-                        use.input(lambda u, sid=sid: h_set_use(name, sid, u), use, None).success(
-                            refresh_profile_panels, profile_dd, [prof_md, ref_md, ref_audio])
+                        panels = [prof_md, ref_md, ref_audio]  # handlers save, then return the fresh panels
+                        txt.blur(lambda t, sid=sid: h_save_text(name, sid, t), txt, panels, show_progress="hidden")
+                        use.input(lambda u, sid=sid: h_set_use(name, sid, u), use, panels, show_progress="hidden")
                         ref.click(lambda tk, sid=sid: h_set_ref(name, sid, tk), seg_tick, seg_tick)
                     with gr.Row():
                         prev_b = gr.Button("← Sebelumnya", size="sm", interactive=page > 0)

@@ -17,8 +17,10 @@ Link berlaku selama sesi Colab hidup. Kalau sesi putus, cukup **Run all** lagi: 
 link baru, dan data Anda tetap ada di Drive.
 
 **Password (disarankan).** Link `gradio.live` bisa dibuka siapa pun yang memilikinya, termasuk
-rekaman Anda di Drive. Isi kolom **PASSWORD** di sel terakhir notebook; aplikasi lalu meminta login
-dengan pengguna `bali` dan password itu.
+rekaman Anda di Drive. Cara paling aman: di Colab buka panel **Secrets** (ikon kunci di kiri),
+tambahkan `BALIVOICE_PASSWORD`, lalu nyalakan *Notebook access*. Password itu tidak tampil di layar
+dan tidak ikut tersimpan di notebook. Cara cepat: isi kolom **PASSWORD** di sel terakhir (tampil di
+layar — hindari saat berbagi layar). Aplikasi lalu meminta login dengan pengguna `bali` dan password itu.
 
 ## Untuk demo
 

@@ -336,3 +336,17 @@ def test_deleting_run_used_by_project_falls_back(trainable):
     ui.h_delete_run(trainable, "run_001", True)
     lora_cb, _ = ui.lora_view("pidato1")
     assert lora_cb["value"] is False and projects.load_project("pidato1")["lora"] is False
+
+
+def test_row_edits_return_fresh_panels(fakes, tmp_path):
+    # per-row listeners inside @gr.render write straight to these panels; the handlers return them
+    ui.h_create_profile("Bli_Made", "", str(make_wav(tmp_path / "p.wav")))
+    ui.h_segment("Bli_Made", 0, False, progress=no_progress)
+    ui.h_transcribe("Bli_Made", 0, progress=no_progress)
+    segs = profiles.load_segments("Bli_Made")
+    before = ui.profile_summary("Bli_Made")
+    md, ref_md, ref_audio = ui.h_set_use("Bli_Made", segs[0]["id"], False)
+    assert md == ui.profile_summary("Bli_Made") != before
+    md, _, _ = ui.h_save_text("Bli_Made", segs[1]["id"], "")
+    assert md == ui.profile_summary("Bli_Made")
+    assert ref_audio is not None or ref_md
