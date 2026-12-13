@@ -1,8 +1,10 @@
+import json
+
 import numpy as np
 import pytest
 import soundfile as sf
 
-from balivoice import profiles, projects, storage
+from balivoice import profiles, projects, storage, training
 from balivoice.text_split import split_sentences
 from helpers import fake_detect, make_wav
 
@@ -11,8 +13,8 @@ class FakeEngine:
     def __init__(self):
         self.calls = []
 
-    def synthesize(self, text, ref_wav, prompt_text, seed, cfg=2.0, steps=10):
-        self.calls.append(dict(text=text, ref_wav=ref_wav, prompt_text=prompt_text, seed=seed, cfg=cfg, steps=steps))
+    def synthesize(self, text, ref_wav, prompt_text, seed, **kw):
+        self.calls.append(dict(text=text, ref_wav=ref_wav, prompt_text=prompt_text, seed=seed, **kw))
         sr = 48000
         return (0.3 * np.sin(np.linspace(0, 400, sr // 2))).astype(np.float32), sr
 
@@ -185,3 +187,131 @@ def test_text_edited_during_generation_stays_pending(proj):
 
     s = projects.generate_sentence(proj, 1, EditingEngine())
     assert s["status"] == "pending" and s["text"] == "Teks baru."
+
+
+def _ckpt(profile, run, step, r=32):
+    d = storage.profile_dir(profile) / "lora" / run / f"step_{step:07d}"
+    d.mkdir(parents=True)
+    (d / "lora_weights.safetensors").write_bytes(b"w")
+    (d / "lora_config.json").write_text(json.dumps({"base_model": "/x", "lora_config": {
+        "enable_lm": True, "enable_dit": True, "enable_proj": False, "r": r, "alpha": r, "dropout": 0.0}}))
+    return d
+
+
+def test_generate_with_lora_passes_checkpoint(proj, ready_profile):
+    d = _ckpt(ready_profile, "run_001", 100)
+    eng = FakeEngine()
+    projects.generate_sentence(proj, 1, eng)
+    assert eng.calls[-1]["lora_path"] is None
+    p = projects.update_settings(proj, lora=True, checkpoint="run_001/step_0000100")
+    assert p["lora"] is True and p["checkpoint"] == "run_001/step_0000100"
+    projects.generate_sentence(proj, 1, eng)
+    assert eng.calls[-1]["lora_path"] == d
+    projects.update_settings(proj, lora=False)
+    projects.generate_sentence(proj, 1, eng)
+    assert eng.calls[-1]["lora_path"] is None
+    assert projects.load_project(proj)["checkpoint"] == "run_001/step_0000100"
+
+
+def test_new_project_defaults_lora_off(proj):
+    p = projects.load_project(proj)
+    assert p["lora"] is False and p["checkpoint"] is None
+
+
+def test_generate_lora_without_checkpoint_errors(proj):
+    projects.update_settings(proj, lora=True)
+    with pytest.raises(ValueError, match="Belum ada checkpoint LoRA"):
+        projects.generate_sentence(proj, 1, FakeEngine())
+    projects.update_settings(proj, checkpoint="run_009/step_0000100")
+    with pytest.raises(ValueError, match="tidak ditemukan"):
+        projects.generate_sentence(proj, 1, FakeEngine())
+
+
+def test_generate_refused_while_training(proj, monkeypatch):
+    monkeypatch.setattr(training, "active_run", lambda: ("Bli_Made", "run_001"))
+    eng = FakeEngine()
+    with pytest.raises(ValueError, match="Pelatihan sedang berjalan"):
+        projects.generate_sentence(proj, 1, eng)
+    with pytest.raises(ValueError, match="Pelatihan sedang berjalan"):
+        projects.generate_missing(proj, eng, lambda d, t: None)
+    assert eng.calls == []
+
+
+def test_engine_reloads_on_lora_config_change(monkeypatch, tmp_root, tmp_path):
+    import sys
+    import types
+
+    from balivoice import tts
+
+    log = []
+
+    class FakeModel:
+        tts_model = types.SimpleNamespace(sample_rate=48000)
+
+        def __init__(self, lora_config):
+            self.lora_config = lora_config
+
+        def generate(self, **kw):
+            return np.zeros(480, dtype=np.float32)
+
+        def load_lora(self, path):
+            log.append(("load_lora", path))
+            return (["a.lora_A"], [])
+
+        def set_lora_enabled(self, on):
+            log.append(("enabled", on))
+
+    def from_pretrained(model_id, **kw):
+        log.append(("from_pretrained", kw.get("lora_config")))
+        return FakeModel(kw.get("lora_config"))
+
+    class LoRAConfig(dict):
+        def __init__(self, **kw):
+            super().__init__(kw)
+
+    voxcpm = types.SimpleNamespace(VoxCPM=types.SimpleNamespace(from_pretrained=from_pretrained))
+    monkeypatch.setitem(sys.modules, "voxcpm", voxcpm)
+    monkeypatch.setitem(sys.modules, "voxcpm.model", types.SimpleNamespace())
+    monkeypatch.setitem(sys.modules, "voxcpm.model.voxcpm2", types.SimpleNamespace(LoRAConfig=LoRAConfig))
+
+    profiles.create_profile("Pr", make_wav(tmp_path / "p.wav"))
+    a, b, c = _ckpt("Pr", "run_001", 100), _ckpt("Pr", "run_001", 200), _ckpt("Pr", "run_002", 100, r=16)
+    eng = tts.Engine()
+    ref = tmp_path / "ref.wav"
+    eng.synthesize("x", ref, "y", seed=1, lora_path=a)
+    eng.synthesize("x", ref, "y", seed=1, lora_path=a)
+    eng.synthesize("x", ref, "y", seed=1, lora_path=b)
+    loads = [e for e in log if e[0] == "from_pretrained"]
+    assert len(loads) == 1 and loads[0][1]["r"] == 32
+    assert [e for e in log if e[0] == "load_lora"] == [("load_lora", str(a)), ("load_lora", str(b))]
+    eng.synthesize("x", ref, "y", seed=1, lora_path=c)
+    loads = [e for e in log if e[0] == "from_pretrained"]
+    assert len(loads) == 2 and loads[1][1]["r"] == 16
+    assert log[-2:] == [("load_lora", str(c)), ("enabled", True)]
+    eng.synthesize("x", ref, "y", seed=1, lora_path=None)
+    assert log[-1] == ("enabled", False)
+    assert len([e for e in log if e[0] == "from_pretrained"]) == 2
+
+
+def test_engine_rejects_lora_that_loads_nothing(monkeypatch, tmp_root, tmp_path):
+    import sys
+    import types
+
+    from balivoice import tts
+
+    class FakeModel:
+        tts_model = types.SimpleNamespace(sample_rate=48000)
+
+        def load_lora(self, path):
+            return ([], ["x.lora_A", "x.lora_B"])
+
+        def set_lora_enabled(self, on):
+            pass
+
+    monkeypatch.setitem(sys.modules, "voxcpm",
+                        types.SimpleNamespace(VoxCPM=types.SimpleNamespace(from_pretrained=lambda *a, **k: FakeModel())))
+    monkeypatch.setitem(sys.modules, "voxcpm.model", types.SimpleNamespace())
+    monkeypatch.setitem(sys.modules, "voxcpm.model.voxcpm2", types.SimpleNamespace(LoRAConfig=lambda **k: k))
+    profiles.create_profile("Pr", make_wav(tmp_path / "p.wav"))
+    with pytest.raises(RuntimeError, match="tidak cocok"):
+        tts.Engine().synthesize("x", tmp_path / "r.wav", "y", seed=1, lora_path=_ckpt("Pr", "run_001", 100))

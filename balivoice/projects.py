@@ -8,7 +8,7 @@ from typing import Callable
 import soundfile as sf
 
 from . import audio as au
-from . import profiles, storage
+from . import profiles, storage, training
 from .text_split import split_sentences
 
 
@@ -24,7 +24,22 @@ def load_project(name: str) -> dict:
     p = storage.read_json(_path(name))
     if p is None:
         raise ValueError(f"Proyek '{name}' tidak ditemukan.")
+    p.setdefault("lora", False)  # projects made before Tahap 2
+    p.setdefault("checkpoint", None)
     return p
+
+
+def _guard_training() -> None:
+    if training.active_run():
+        raise ValueError(training.BUSY)
+
+
+def _lora_path(p: dict) -> Path | None:
+    if not p["lora"]:
+        return None
+    if not p["checkpoint"]:
+        raise ValueError("Belum ada checkpoint LoRA untuk profil ini — latih dulu di langkah 2, atau matikan LoRA.")
+    return training.checkpoint_path(p["profile"], p["checkpoint"])
 
 
 def _save(p: dict) -> None:
@@ -46,6 +61,8 @@ def create_project(name: str, profile: str, text: str) -> dict:
         "pause_s": 0.4,
         "cfg": 2.0,
         "steps": 10,
+        "lora": False,
+        "checkpoint": None,
         "sentences": [{"idx": i, "text": t, "seed": None, "file": None, "status": "pending"}
                       for i, t in enumerate(sentences, 1)],
     }
@@ -64,17 +81,23 @@ def _norm(text: str) -> str:
     return " ".join((text or "").split())
 
 
-def update_settings(name: str, *, cfg: float | None = None, steps: int | None = None) -> dict:
+def update_settings(name: str, *, cfg: float | None = None, steps: int | None = None,
+                    lora: bool | None = None, checkpoint: str | None = None) -> dict:
+    """Changing the LoRA settings does not reset sentence statuses: the user decides what to regenerate."""
     with storage.LOCK:
-        return _update_settings(name, cfg, steps)
+        return _update_settings(name, cfg, steps, lora, checkpoint)
 
 
-def _update_settings(name: str, cfg, steps) -> dict:
+def _update_settings(name: str, cfg, steps, lora=None, checkpoint=None) -> dict:
     p = load_project(name)
     if cfg is not None:
         p["cfg"] = float(cfg)
     if steps is not None:
         p["steps"] = int(steps)
+    if lora is not None:
+        p["lora"] = bool(lora)
+    if checkpoint is not None:
+        p["checkpoint"] = checkpoint or None
     _save(p)
     return p
 
@@ -106,14 +129,17 @@ def sentence_path(name: str, s: dict) -> Path | None:
 
 
 def generate_sentence(name: str, idx: int, engine, new_seed: bool = True) -> dict:
+    _guard_training()
     p = load_project(name)
     s = _sentence(p, idx)
+    lora_path = _lora_path(p)
     ref_wav, ref_text = profiles.get_reference(p["profile"])
     seed = random.randint(0, 2**31 - 1) if new_seed or s["seed"] is None else s["seed"]
     while new_seed and seed == s["seed"]:
         seed = random.randint(0, 2**31 - 1)
     text = s["text"]
-    wav, sr = engine.synthesize(text, ref_wav, ref_text, seed=seed, cfg=p["cfg"], steps=p["steps"])
+    wav, sr = engine.synthesize(text, ref_wav, ref_text, seed=seed, cfg=p["cfg"], steps=p["steps"],
+                                 lora_path=lora_path)
     rel = f"sentences/{s['idx']:04d}.wav"
     au.write_wav(storage.project_dir(name) / rel, wav, sr)
     with storage.LOCK:  # re-read so edits made while generating are not lost
@@ -128,6 +154,7 @@ def generate_sentence(name: str, idx: int, engine, new_seed: bool = True) -> dic
 
 
 def generate_missing(name: str, engine, on_progress: Callable[[int, int], None]) -> int:
+    _guard_training()
     todo = [s["idx"] for s in load_project(name)["sentences"] if s["status"] == "pending"]
     for i, idx in enumerate(todo, 1):
         generate_sentence(name, idx, engine)

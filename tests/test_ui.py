@@ -8,7 +8,7 @@ from helpers import fake_detect, make_wav
 
 
 class FakeEngine:
-    def synthesize(self, text, ref_wav, prompt_text, seed, cfg=2.0, steps=10):
+    def synthesize(self, text, ref_wav, prompt_text, seed, **kw):
         return np.full(24000, 0.1, dtype=np.float32), 48000
 
 
