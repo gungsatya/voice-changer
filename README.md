@@ -81,7 +81,9 @@ Kalau pelatihan **gagal** (misalnya GPU kehabisan memori di L4), log terakhir ta
 Coba runtime A100, atau kecilkan **LoRA rank** di **Lanjutan**.
 
 ### 3 · Buat Pidato
-1. **Proyek baru:** tempel teks pidato. Teks dipecah otomatis per kalimat.
+1. **Proyek baru:** pilih **Profil suara**, lalu tempel teks pidato. Teks dipecah otomatis per kalimat.
+   Profil proyek bisa diganti nanti lewat **Profil suara proyek**; kalimat yang sudah dibuat kembali ke
+   "belum" karena suaranya milik profil lama, dan LoRA mengikuti checkpoint profil baru.
 2. **Pakai LoRA** dan **Checkpoint** (setelah ada hasil latihan di langkah 2): pilih checkpoint
    profil proyek ini. Mengganti checkpoint tidak mengubah kalimat yang sudah jadi; tekan **Ulang**
    untuk kalimat yang ingin dibuat ulang.
