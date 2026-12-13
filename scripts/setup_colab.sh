@@ -21,7 +21,14 @@ if ! asr_ok; then
   echo ">> Membuat lingkungan ASR terpisah ($ASR_ENV)…"
   rm -rf "$ASR_ENV"  # a half-finished install from an earlier run is rebuilt from scratch
   uv venv "$ASR_ENV" --python 3.12
-  uv pip install --python "$ASR_ENV/bin/python" omnilingual-asr
+  # fairseq2n 0.6 pins torch==2.8.0, but torchaudio>=2.9 declares no torch pin, so the resolver would
+  # pick an ABI-incompatible torchaudio ("undefined symbol: torch_library_impl"). Pin the trio together.
+  uv pip install --python "$ASR_ENV/bin/python" "omnilingual-asr==0.2.0" "torch==2.8.0" "torchaudio==2.8.0"
 fi
-asr_ok && echo ">> Lingkungan ASR siap."
+if ! asr_ok; then
+  echo ">> GAGAL: lingkungan ASR terpasang tetapi tidak bisa diimpor. Detail:"
+  "$ASR_ENV/bin/python" -c "import omnilingual_asr" || true
+  exit 1
+fi
+echo ">> Lingkungan ASR siap."
 echo ">> Instalasi selesai."
