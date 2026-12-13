@@ -22,6 +22,7 @@ def _segments(n, dur):
 def prof(tmp_root, tmp_path, monkeypatch):
     monkeypatch.setattr(training, "TRAIN_CMD", lambda cfg: [sys.executable, str(FAKE), "--config_path", str(cfg)])
     monkeypatch.setattr(training, "PRETRAINED", lambda: "/fake/VoxCPM2")
+    monkeypatch.setattr(training, "HAS_GPU", lambda: True)
     monkeypatch.setenv("FAKE_TRAIN_DELAY", "0.01")
     profiles.create_profile("Bli_Made", make_wav(tmp_path / "src.wav", 5), "")
     profiles.save_segments("Bli_Made", _segments(25, 9.0))
@@ -350,3 +351,11 @@ def test_reused_pid_of_another_process_is_not_running(prof):
     finally:
         other.kill()
         other.wait()
+
+
+def test_training_refused_without_gpu(prof, monkeypatch):
+    # VoxCPM's trainer autocasts with CUDA only; on CPU it crashes on a bf16/float mismatch
+    monkeypatch.setattr(training, "HAS_GPU", lambda: False)
+    with pytest.raises(ValueError, match="GPU"):
+        training.start_run(prof, num_iters=4, save_interval=2)
+    assert training.list_runs(prof) == []

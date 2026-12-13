@@ -40,6 +40,19 @@ TRAIN_CMD: Callable[[Path], list[str]] = lambda cfg: [sys.executable, str(SCRIPT
 PRETRAINED: Callable[[], str] = _default_pretrained
 
 
+def _has_gpu() -> bool:
+    try:
+        import torch
+    except ImportError:
+        return False
+    return torch.cuda.is_available()
+
+
+HAS_GPU: Callable[[], bool] = _has_gpu
+NO_GPU = ("Pelatihan butuh GPU. Di Colab pilih Runtime → Change runtime type → GPU (L4 atau A100), "
+          "lalu jalankan ulang semua sel.")
+
+
 # ---------- paths ----------
 def _lora_dir(profile: str) -> Path:
     return storage.profile_dir(profile) / "lora"
@@ -299,6 +312,8 @@ def _refuse_if_busy() -> None:
 
 def start_run(profile: str, *, num_iters: int = 500, save_interval: int = 100, learning_rate: float = 1e-4,
               r: int = 32, alpha: int = 32, pretrained_path: str | None = None) -> str:
+    if not HAS_GPU():  # VoxCPM's trainer autocasts with CUDA only; on CPU it crashes mid-step
+        raise ValueError(NO_GPU)
     with _START_LOCK:
         _refuse_if_busy()
         counter = storage.profile_dir(profile) / "lora" / "last_run.json"
@@ -330,6 +345,8 @@ def start_run(profile: str, *, num_iters: int = 500, save_interval: int = 100, l
 
 
 def resume_run(profile: str, run: str) -> None:
+    if not HAS_GPU():
+        raise ValueError(NO_GPU)
     with _START_LOCK:
         if (runs := list_runs(profile)) and run != runs[-1]:
             raise ValueError("Hanya run terakhir yang bisa dilanjutkan.")

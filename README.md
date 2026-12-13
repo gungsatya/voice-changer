@@ -112,6 +112,7 @@ Coba runtime A100, atau kecilkan **LoRA rank** di **Lanjutan**.
 |---|---|
 | Sel 3 berhenti dengan `GAGAL: lingkungan ASR …` | Instalasi Omnilingual ASR rusak. Jalankan ulang sel 3; lingkungan `/content/asr-env` dihapus dan dipasang ulang. Kalau tetap gagal, salin pesan di bawah "Detail" untuk dilaporkan. |
 | "GPU kehabisan memori" saat generate | Pelatihan atau proses lain masih memakai GPU. Hentikan pelatihan di langkah 2, atau **Runtime → Restart session** lalu jalankan sel 4. |
+| "Pelatihan butuh GPU" | Runtime Colab tanpa GPU. **Runtime → Change runtime type → GPU** (L4 atau A100), lalu **Run all**. Skrip pelatihan VoxCPM hanya berjalan di GPU CUDA. |
 | Pelatihan **gagal** dengan `CUDA out of memory` di log | L4 tidak cukup. Pakai A100, atau kecilkan **LoRA rank** (16 atau 8) di **Lanjutan**. |
 | Link `gradio.live` tidak bisa dibuka | Sesi Colab berhenti atau link sudah kedaluwarsa. Jalankan sel 4 lagi untuk link baru. |
 | "Google Drive tidak bisa dibaca/ditulis" | Koneksi Drive di Colab terputus. Pilih **Runtime → Restart session**, lalu **Run all** (Drive disambung ulang; data tetap aman). |

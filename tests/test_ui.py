@@ -137,6 +137,7 @@ FAKE_TRAIN = Path(__file__).with_name("fake_train.py")
 def trainable(fakes, tmp_path, monkeypatch):
     monkeypatch.setattr(training, "TRAIN_CMD", lambda cfg: [sys.executable, str(FAKE_TRAIN), "--config_path", str(cfg)])
     monkeypatch.setattr(training, "PRETRAINED", lambda: "/fake/VoxCPM2")
+    monkeypatch.setattr(training, "HAS_GPU", lambda: True)
     monkeypatch.setenv("FAKE_TRAIN_DELAY", "0.01")
     profiles.create_profile("Bli_Made", make_wav(tmp_path / "p.wav", 5), "")
     segs = [{"id": i, "file": f"{i:04d}.wav", "start": 0.0, "end": 9.0, "duration": 9.0,
