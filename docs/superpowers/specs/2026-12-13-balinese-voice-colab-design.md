@@ -1,6 +1,6 @@
 # Desain: BaliVoice — Kloning Suara & Logat Bahasa Bali di Google Colab
 
-Tanggal: 2026-12-13 · Status: menunggu persetujuan
+Tanggal: 2026-12-13 · Status: menunggu persetujuan (pertanyaan builder sudah dijawab)
 
 ## 1. Maksud dan alasannya
 
@@ -15,6 +15,10 @@ pembicara, tanpa naskah. Pengguna ingin:
 Ini untuk **tugas akhir mata kuliah *Practical Data Science***. Yang dinilai adalah *sejauh mana
 aplikasi ini bisa dibuat dan berfungsi*. **Tidak diperlukan evaluasi terukur** (tanpa metrik,
 tanpa perbandingan formal).
+
+**Pengguna sendiri yang mendemokan aplikasi**, di akun Colab Pro miliknya dan dengan rekamannya
+sendiri. Tidak perlu profil contoh atau jalur demo untuk penguji. **Tenggat: sebelum Rabu,
+16 Desember 2026** (desain ditulis Minggu, 13 Desember).
 
 Lingkungan: **Google Colab Pro**. Semua masukan dan hasil disimpan di **Google Drive**.
 Antarmuka **Gradio** dibuka lewat link sementara yang dicetak notebook.
@@ -70,7 +74,8 @@ Antarmuka **Gradio** dibuka lewat link sementara yang dicetak notebook.
 ## 3. Batasan
 
 - GPU Colab Pro: L4 (24 GB) atau A100 diharapkan. T4 (16 GB, tanpa bf16 native) mungkin berjalan
-  lebih lambat atau tidak muat untuk pelatihan. Aplikasi mendeteksi GPU dan memberi peringatan bila T4.
+  lebih lambat atau tidak muat untuk pelatihan. Aplikasi mendeteksi GPU dan memberi peringatan bila T4. Dukungan penuh T4 di luar cakupan,
+karena demo memakai Colab Pro pengguna.
 - Hanya satu GPU. Model ASR, proses pelatihan, dan model generate **tidak boleh** memakan VRAM
   bersamaan: model sebelumnya harus dilepas sebelum tahap berikutnya.
 - Omnilingual ASR (berbasis fairseq2) **mungkin bentrok** versi PyTorch dengan VoxCPM.
@@ -82,6 +87,16 @@ Antarmuka **Gradio** dibuka lewat link sementara yang dicetak notebook.
   secara atomik (tulis ke `.tmp` lalu rename), jangan append per baris ke Drive.
 - Di lingkungan pengembangan ini GPU tidak tersedia. Logika diuji dengan model tiruan. Uji dengan
   model sungguhan dilakukan di Colab, oleh pengguna atau lewat Colab CLI bila memungkinkan.
+
+### Urutan pembangunan karena tenggat
+
+Bangun bertahap. Setiap tahap harus meninggalkan versi yang bisa didemokan:
+
+1. **Tahap 1:** notebook + Drive + Langkah 1 (potong, ASR, editor) + Langkah 3 tanpa LoRA
+   (generate per kalimat, ulang, gabungkan). Aplikasi sudah bisa didemokan di titik ini.
+2. **Tahap 2:** Langkah 2 (pelatihan LoRA, hentikan/lanjutkan, pemilih checkpoint) dan sakelar
+   LoRA di Langkah 3.
+3. **Tahap 3:** pemolesan tampilan dan README.
 
 ## 4. Pendekatan yang dipertimbangkan
 
