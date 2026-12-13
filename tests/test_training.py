@@ -126,6 +126,8 @@ def test_dead_pid_reads_as_stopped(prof):
     storage.write_json(training.run_dir(prof, run) / "run.json", {**meta, "status": "running", "pid": dead.pid})
     # Colab restarted mid-run: training_state is behind num_iters
     (training.run_dir(prof, run) / "latest" / "training_state.json").write_text('{"step": 20}')
+    import shutil
+    shutil.rmtree(training.run_dir(prof, run) / "step_0000040")  # only the final save writes it
     assert training.run_info(prof, run)["status"] == "stopped"
     assert training.active_run() is None
     training.resume_run(prof, run)
@@ -210,3 +212,61 @@ def test_checkpoints_exclude_untrained_step_zero(prof, monkeypatch):
     assert (training.run_dir(prof, run) / "step_0000000").is_dir()  # saved by the trainer, not pruned yet
     assert training.checkpoints(prof) == []
     assert "step_0000000" not in training.run_info(prof, run)["checkpoints"]
+
+
+def _write_run(prof, run="run_001", num_iters=100, status="stopped"):
+    d = training.run_dir(prof, run)
+    d.mkdir(parents=True)
+    storage.write_json(d / "run.json", {"run": run, "status": status, "pid": None, "num_iters": num_iters})
+    return d
+
+
+def test_eta_from_log_intervals(prof):
+    d = _write_run(prof, num_iters=100, status="running")
+    sleeper = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(5)"])
+    try:
+        storage.write_json(d / "run.json", {**storage.read_json(d / "run.json"), "pid": sleeper.pid})
+        (d / "train.log").write_text(
+            "[train] step 30: loss/diff: 0.5, loss/stop: 0.01, lr: 0.0001, epoch: 1.0, grad_norm: 1.0, log interval: 20.00s\n"
+            "[train] step 40: loss/diff: 0.4, loss/stop: 0.01, lr: 0.0001, epoch: 1.2, grad_norm: 1.0, log interval: 30.00s\n")
+        info = training.run_info(prof, "run_001")
+        assert info["status"] == "running" and info["step"] == 41
+        assert info["eta_s"] == pytest.approx((100 - 41) * 3.0)
+    finally:
+        sleeper.kill()
+        sleeper.wait()
+    assert training.run_info(prof, "run_001")["eta_s"] is None  # not running
+
+
+def test_stop_before_handler_reads_stopped(prof, monkeypatch):
+    monkeypatch.setenv("FAKE_TRAIN_STARTUP", "3")
+    run = training.start_run(prof, num_iters=40, save_interval=20)
+    time.sleep(0.5)
+    training.stop_run(prof, run)
+    info = _wait(prof, run)
+    assert info["status"] == "stopped"
+
+
+def test_saved_step_tolerates_partial_json(prof):
+    d = _write_run(prof)
+    (d / "latest").mkdir()
+    (d / "latest" / "training_state.json").write_text('{"st')
+    assert training.run_info(prof, "run_001")["step"] == 0
+
+
+def test_finished_from_step_folder_when_latest_missing(prof):
+    d = _write_run(prof, num_iters=100, status="running")
+    (d / "step_0000100").mkdir()
+    storage.write_json(d / "run.json", {**storage.read_json(d / "run.json"), "pid": 999999999})
+    assert training.run_info(prof, "run_001")["status"] == "finished"
+
+
+def test_delete_run_refused_while_running_then_ok(prof, monkeypatch):
+    monkeypatch.setenv("FAKE_TRAIN_DELAY", "0.05")
+    run = training.start_run(prof, num_iters=400, save_interval=100)
+    with pytest.raises(ValueError, match="sedang berjalan"):
+        training.delete_run(prof, run)
+    training.stop_run(prof, run)
+    _wait(prof, run)
+    training.delete_run(prof, run)
+    assert training.list_runs(prof) == [] and not training.run_dir(prof, run).exists()

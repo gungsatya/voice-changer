@@ -3,7 +3,8 @@ YAML via --config_path, `[train] step N: …` lines in save_path/train.log, step
 step % save_interval == 0 and at num_iters - 1 and num_iters, a `latest/` copy, resume from
 latest/training_state.json, and save-then-exit(0) on SIGINT/SIGTERM.
 
-Env: FAKE_TRAIN_DELAY (seconds per step, default 0.05), FAKE_TRAIN_FAIL=1 (OOM, exit 1)."""
+Env: FAKE_TRAIN_DELAY (seconds per step, default 0.05), FAKE_TRAIN_FAIL=1 (OOM, exit 1),
+FAKE_TRAIN_STARTUP (seconds of 'model loading' before the SIGINT handler is installed)."""
 
 import json
 import os
@@ -40,6 +41,7 @@ if os.environ.get("FAKE_TRAIN_FAIL") == "1":
     print("torch.OutOfMemoryError: CUDA out of memory. Tried to allocate 2.00 GiB", file=sys.stderr)
     sys.exit(1)
 
+time.sleep(float(os.environ.get("FAKE_TRAIN_STARTUP", "0")))  # model loading, before the handler exists
 state = save / "latest" / "training_state.json"
 start = json.loads(state.read_text())["step"] if state.exists() else 0
 cur = {"step": start}

@@ -25,6 +25,7 @@ LOG_TAIL = 8
 RUN_RE = re.compile(r"^run_(\d{3})$")
 STEP_RE = re.compile(r"^step_(\d{7})$")
 LOG_RE = re.compile(r"\[train\] step (\d+): loss/diff: ([0-9.eE+-]+)")
+INTERVAL_RE = re.compile(r"log interval: ([0-9.]+)s")
 SCRIPT = Path(__file__).with_name("vendor") / "train_voxcpm_finetune.py"
 BUSY = "Pelatihan sedang berjalan — hentikan dulu di langkah 2."
 
@@ -136,8 +137,14 @@ def _alive(pid) -> bool:
 
 
 def _saved_step(d: Path) -> int:
-    state = storage.read_json(d / "latest" / "training_state.json", {}) or {}
-    return int(state.get("step", 0))
+    """Newest saved step: latest/training_state.json, or the newest step_* folder if latest/ is missing
+    or half-written (the script rebuilds it with rmtree + copytree, which can fail on Drive)."""
+    try:
+        state = storage.read_json(d / "latest" / "training_state.json", {}) or {}
+        latest = int(state.get("step", 0))
+    except (ValueError, OSError, AttributeError):
+        latest = 0
+    return max([latest, *_steps(d)])
 
 
 def _tail(path: Path, n: int = LOG_TAIL) -> list[str]:
@@ -160,15 +167,21 @@ def run_info(profile: str, run: str) -> dict:
     d = run_dir(profile, run)
     meta = storage.read_json(d / "run.json", {}) or {}
     status = _live_status(d, meta)
-    step, loss = _saved_step(d), None
-    for line in reversed(_tail(d / "train.log", 50)):
-        if m := LOG_RE.search(line):
-            step, loss = max(step, int(m.group(1)) + 1), float(m.group(2))
-            break
+    step, loss, eta = _saved_step(d), None, None
+    logged = [(m, line) for line in _tail(d / "train.log", 50) if (m := LOG_RE.search(line))]
+    if logged:
+        m, line = logged[-1]
+        step, loss = max(step, int(m.group(1)) + 1), float(m.group(2))
+    num_iters = int(meta.get("num_iters", step) or step)
+    step = min(step, num_iters)
+    if status == "running" and len(logged) >= 2:
+        gap = int(logged[-1][0].group(1)) - int(logged[-2][0].group(1))
+        if gap > 0 and (iv := INTERVAL_RE.search(logged[-1][1])):
+            eta = (num_iters - step) * float(iv.group(1)) / gap
     log = d / ("process.log" if status == "failed" else "train.log")
-    return {**meta, "run": run, "status": status, "step": min(step, int(meta.get("num_iters", step) or step)),
-            "last_loss": loss, "checkpoints": [f"step_{s:07d}" for s in _usable_steps(d)],
-            "log_tail": _tail(log) or _tail(d / "process.log")}
+    return {**meta, "run": run, "status": status, "step": step, "num_iters": num_iters, "last_loss": loss,
+            "eta_s": eta, "checkpoints": [f"step_{s:07d}" for s in _usable_steps(d)],
+            "log_tail": _tail(log) or _tail(d / "process.log"), "can_resume": (d / "latest").is_dir()}
 
 
 def active_run() -> tuple[str, str] | None:
@@ -213,7 +226,7 @@ def _launch(d: Path) -> None:
     proc = subprocess.Popen(TRAIN_CMD(d / "config.yaml"), stdout=log, stderr=subprocess.STDOUT,
                             stdin=subprocess.DEVNULL, start_new_session=True, env=env, cwd=str(d))
     log.close()
-    meta = _set_meta(d, status="running", pid=proc.pid, exit_code=None)
+    meta = _set_meta(d, status="running", pid=proc.pid, exit_code=None, stop_requested=False)
 
     def reap():
         code = proc.wait()
@@ -222,7 +235,11 @@ def _launch(d: Path) -> None:
         except (ProcessLookupError, PermissionError):
             pass
         done = _saved_step(d) >= int(meta["num_iters"])
-        status = "failed" if code != 0 else ("finished" if done else "stopped")
+        stopped_by_user = bool((storage.read_json(d / "run.json", {}) or {}).get("stop_requested"))
+        if code != 0 and not stopped_by_user:  # e.g. OOM; a SIGINT before the handler exists is not a failure
+            status = "failed"
+        else:
+            status = "finished" if done else "stopped"
         _prune(d, int(meta["num_iters"]))
         with storage.LOCK:  # compare-and-set: never overwrite the status of a newer process of this run
             current = storage.read_json(d / "run.json", {}) or {}
@@ -301,6 +318,23 @@ def resume_run(profile: str, run: str) -> None:
 def stop_run(profile: str, run: str) -> None:
     """SIGINT to the trainer itself: it saves the current step and exits 0. Its dataloader workers
     are not signalled (they would print KeyboardInterrupt noise mid-save); the reaper kills them."""
-    meta = storage.read_json(run_dir(profile, run) / "run.json", {}) or {}
+    d = run_dir(profile, run)
+    meta = storage.read_json(d / "run.json", {}) or {}
     if meta.get("status") == "running" and _alive(meta.get("pid")):
+        _set_meta(d, stop_requested=True)
         os.kill(int(meta["pid"]), signal.SIGINT)
+
+
+def delete_run(profile: str, run: str) -> None:
+    """Remove a whole run folder from Drive (checkpoints included). Projects pointing at it fall back
+    to the newest remaining checkpoint, or LoRA off, the next time they are opened."""
+    with _START_LOCK:
+        d = run_dir(profile, run)
+        if not d.is_dir():
+            raise ValueError(f"{run} tidak ditemukan.")
+        if run_info(profile, run)["status"] == "running":
+            raise ValueError(f"{run} sedang berjalan — hentikan dulu sebelum menghapus.")
+        reaper = _REAPERS.pop(str(d), None)
+        if reaper is not None:
+            reaper.join(timeout=120)
+        shutil.rmtree(d)

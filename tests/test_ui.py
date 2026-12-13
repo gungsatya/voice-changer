@@ -224,3 +224,21 @@ def test_resume_button_not_reenabled_after_success(fakes):
     chain = [f for f in demo.fns.values() if btn in f.outputs and not f.inputs]
     enable = [f for f in chain if f.fn().get("interactive") is True]
     assert enable and all(f.trigger_only_on_failure for f in enable)
+
+
+def test_delete_run_needs_confirmation(trainable):
+    ui.h_train_start(trainable, 20, 10, 1e-4, 32, progress=no_progress)
+    _until_done(trainable)
+    with pytest.raises(gr.Error, match="Centang"):
+        ui.h_delete_run(trainable, "run_001", False)
+    out = ui.h_delete_run(trainable, "run_001", True)
+    assert training.list_runs(trainable) == [] and "Belum ada run" in out[0]
+
+
+def test_resume_disabled_without_latest(trainable):
+    d = training.run_dir(trainable, "run_001")
+    d.mkdir(parents=True)
+    from balivoice import storage
+    storage.write_json(d / "run.json", {"run": "run_001", "status": "stopped", "pid": None, "num_iters": 50})
+    *_, resume_b = ui.train_view(trainable)
+    assert resume_b["interactive"] is False

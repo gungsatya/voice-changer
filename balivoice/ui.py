@@ -255,12 +255,16 @@ def _run_line(info: dict) -> str:
     line = f"**{info['run']}** · {label} · langkah {info['step']} / {info['num_iters']}"
     if info["last_loss"] is not None:
         line += f" · loss {info['last_loss']:.4f}"
+    if info.get("eta_s") is not None:
+        line += f" · sisa ± {max(1, round(info['eta_s'] / 60))} mnt"
     if info["status"] == "running" and info["step"] == 0:
         line += "  \nMenyiapkan model dan data — pemuatan pertama bisa beberapa menit."
     elif info["status"] == "failed":
         line += "  \n⚠️ Pelatihan gagal — lihat log di bawah. Kehabisan memori GPU? Pakai A100 atau kecilkan rank."
-    elif info["status"] == "stopped":
+    elif info["status"] == "stopped" and info.get("can_resume"):
         line += "  \nTekan **Lanjutkan run terakhir** untuk melanjutkan dari checkpoint terakhir."
+    elif info["status"] == "stopped":
+        line += "  \nDihentikan sebelum checkpoint pertama — mulai run baru."
     elif info["status"] == "finished":
         line += f"  \n{len(info['checkpoints'])} checkpoint siap dipakai di langkah 3."
     return line
@@ -281,7 +285,7 @@ def train_view(name):
     table = [[i["run"], STATUS_ID.get(i["status"], i["status"]), f"{i['step']} / {i['num_iters']}",
               len(i["checkpoints"]), i.get("created_at", "")] for i in reversed(infos)]
     act = training.active_run()
-    can_resume = last["status"] in ("stopped", "failed") and act is None
+    can_resume = last["status"] in ("stopped", "failed") and act is None and last["can_resume"]
     return (_run_line(last), "\n".join(last["log_tail"]), table, gr.update(active=running),
             gr.update(interactive=running), gr.update(interactive=can_resume))
 
@@ -324,6 +328,21 @@ def h_train_resume(name, progress=gr.Progress()):
     training.resume_run(name, runs[-1])
     gr.Info(f"{runs[-1]} dilanjutkan.")
     return train_view(name)
+
+
+@_friendly
+def h_delete_run(name, run, confirm):
+    _need(name, "profil")
+    _need(run, "run")
+    if not confirm:
+        raise ValueError("Centang konfirmasi dulu — run dan semua checkpoint-nya akan dihapus permanen dari Drive.")
+    training.delete_run(name, run)
+    gr.Info(f"{run} dihapus dari Drive.")
+    return train_view(name)
+
+
+def run_choices(name):
+    return gr.update(choices=training.list_runs(name)[::-1] if name else [], value=None)
 
 
 def lora_view(project):
@@ -471,6 +490,11 @@ def build_app() -> gr.Blocks:
                                           interactive=False, label="Semua run")
                 gr.Markdown("Dengarkan hasil tiap checkpoint di langkah 3 — checkpoint terakhir belum tentu "
                             "yang terbaik.", elem_classes="bv-hint")
+                with gr.Accordion("Kelola run", open=False):
+                    with gr.Row(equal_height=True):
+                        del_run = gr.Dropdown([], value=None, label="Run", scale=2)
+                        del_ok = gr.Checkbox(False, label="Ya, hapus permanen dari Drive", scale=2)
+                        del_btn = gr.Button("Hapus run", variant="stop", scale=1)
                 train_timer = gr.Timer(5, active=False)
 
             # ---------------- 3 · Buat Pidato ----------------
@@ -567,13 +591,16 @@ def build_app() -> gr.Blocks:
         train_outputs = [train_md, train_log, runs_table, train_timer, stop_btn, resume_btn]
 
         def on_train_profile(name):
-            return train_data_summary(name), *train_view(name)
+            return train_data_summary(name), *train_view(name), run_choices(name)
 
-        profile_dd.change(on_train_profile, profile_dd, [train_data_md, *train_outputs])
-        train_tab.select(on_train_profile, profile_dd, [train_data_md, *train_outputs])
+        profile_dd.change(on_train_profile, profile_dd, [train_data_md, *train_outputs, del_run])
+        train_tab.select(on_train_profile, profile_dd, [train_data_md, *train_outputs, del_run])
+        del_btn.click(h_delete_run, [profile_dd, del_run, del_ok], train_outputs).success(
+            lambda n: (run_choices(n), False), profile_dd, [del_run, del_ok])
         train_timer.tick(train_view, profile_dd, train_outputs, show_progress="hidden")
         _busy_chain(train_btn, "Latih (run baru)", "Menyiapkan…", h_train_start,
-                    [profile_dd, iters, every, lr, rank], train_outputs, [train_md])
+                    [profile_dd, iters, every, lr, rank], train_outputs, [train_md],
+                    after=(run_choices, profile_dd, del_run))
         stop_btn.click(h_train_stop, profile_dd, train_outputs)
         # Not _busy_chain: its restore would re-enable "Lanjutkan" after train_view disabled it for the
         # now-running run. Only a failure gives the button back.
