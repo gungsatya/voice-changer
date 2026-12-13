@@ -1,4 +1,5 @@
 import numpy as np
+import gradio as gr
 import pytest
 import soundfile as sf
 
@@ -81,3 +82,38 @@ def test_gpu_listeners_share_one_queue(fakes):
     gpu = [f for name, f in fns.items() if name in ("h_segment", "h_transcribe", "h_generate_all")]
     assert len(gpu) == 3
     assert {f.concurrency_id for f in gpu} == {"gpu"} and all(f.concurrency_limit == 1 for f in gpu)
+
+
+def _fns_by_name(demo):
+    return {f.name: f for f in demo.fns.values()}
+
+
+def test_long_jobs_show_progress_on_visible_component(fakes):
+    # Regression: these listeners only output hidden gr.State, so Gradio had nowhere to draw
+    # its progress bar and the button looked dead while ASR/segmentation/generation ran.
+    demo = ui.build_app()
+    fns = _fns_by_name(demo)
+    for name in ("h_segment", "h_transcribe", "h_generate_all"):
+        f = fns[name]
+        targets = f.show_progress_on or f.outputs
+        assert any(not isinstance(t, gr.State) and t.visible for t in targets), name
+        assert f.show_progress == "full", name
+
+
+def test_long_jobs_mark_button_busy_then_restore(fakes):
+    demo = ui.build_app()
+    busy = {lbl: b for b in demo.blocks.values() if isinstance(b, gr.Button)
+            for lbl in [b.value]}
+    for label, busy_label in (("Potong otomatis", "Memotong…"),
+                              ("Buat draf transkrip", "Mentranskripsi…"),
+                              ("Generate semua kalimat", "Membuat suara…")):
+        btn = busy[label]
+        chain = [f for f in demo.fns.values() if btn in f.outputs]
+        upd = [f.fn() for f in chain if f.fn and not f.inputs]
+        assert {"value": busy_label, "interactive": False, "__type__": "update"} in upd, label
+        assert {"value": label, "interactive": True, "__type__": "update"} in upd, label
+        # Gradio 6.33's frontend skips `.then` listeners after an error (only `.failure` fires),
+        # so the button must also be restored from a failure listener or it stays busy forever.
+        restore_on_fail = [f for f in chain if not f.inputs and f.trigger_only_on_failure
+                           and f.fn() == {"value": label, "interactive": True, "__type__": "update"}]
+        assert restore_on_fail, label

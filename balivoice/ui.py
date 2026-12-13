@@ -223,6 +223,25 @@ def _pager(page, total):
     return page, pages
 
 
+def _busy_chain(btn, label, busy_label, fn, inputs, outputs, progress_on, after=None):
+    """Long GPU job behind a button: the button turns into a disabled "busy" label at once, the
+    progress bar is drawn on a visible component (the job itself only outputs hidden State), and
+    the button is restored afterwards.
+
+    Gradio 6.33's frontend does not run `.then` listeners after an error, only `.failure` ones
+    (despite the docs), so the restore is attached to the failure path of every step too."""
+    def restore():
+        return gr.update(value=label, interactive=True)
+
+    ev = btn.click(lambda: gr.update(value=busy_label, interactive=False), None, btn, queue=False)
+    ev = ev.then(fn, inputs, outputs, show_progress="full", show_progress_on=progress_on, **GPU)
+    ev.failure(restore, None, btn, queue=False)
+    if after:
+        ev = ev.success(*after)
+        ev.failure(restore, None, btn, queue=False)
+    return ev.then(restore, None, btn, queue=False)
+
+
 # ---------- layout ----------
 def build_app() -> gr.Blocks:
     with gr.Blocks(title="BaliVoice") as demo:
@@ -329,8 +348,8 @@ def build_app() -> gr.Blocks:
                             label = {"pending": "belum", "generated": "sudah", "ok": "OK"}[s["status"]]
                             gr.Markdown(f"**{idx:03d}**  \n{label}", elem_classes="bv-idx", min_height=0)
                             txt = gr.Textbox(s["text"], show_label=False, lines=2, scale=5, interactive=True)
-                            gr.Audio(str(path) if path and s["status"] != "pending" else None, type="filepath",
-                                     interactive=False, show_label=False, scale=3)
+                            aud = gr.Audio(str(path) if path and s["status"] != "pending" else None,
+                                           type="filepath", interactive=False, show_label=False, scale=3)
                             with gr.Column(scale=1, min_width=110):
                                 ok = gr.Checkbox(s["status"] == "ok", label="OK",
                                                  interactive=s["status"] != "pending")
@@ -338,9 +357,8 @@ def build_app() -> gr.Blocks:
                         txt.blur(lambda t, tk, idx=idx: h_save_sentence(name, idx, t, tk), [txt, sen_tick], sen_tick)
                         ok.input(lambda v, idx=idx: h_set_ok(name, idx, v), ok, None).then(
                             project_summary, project_dd, proj_md)
-                        again.click(lambda tk, idx=idx: h_regenerate(name, idx, tk), sen_tick, sen_tick,
-                                    **GPU).then(
-                            project_summary, project_dd, proj_md)
+                        _busy_chain(again, "Ulang", "…", lambda tk, idx=idx: h_regenerate(name, idx, tk),
+                                    sen_tick, sen_tick, [aud], after=(project_summary, project_dd, proj_md))
                     with gr.Row():
                         prev_b = gr.Button("← Sebelumnya", size="sm", interactive=page > 0)
                         gr.Markdown(f"Halaman {page + 1} dari {pages}", elem_classes="bv-hint")
@@ -373,15 +391,18 @@ def build_app() -> gr.Blocks:
         new_btn.click(h_create_profile, [new_name, new_notes, new_file], [profile_dd, prof_md])
         profile_dd.change(on_profile, profile_dd, prof_outputs)
         refresh_btn.click(refresh_all, [profile_dd, project_dd], [profile_dd, project_dd])
-        seg_btn.click(h_segment, [profile_dd, seg_tick, reseg], [seg_tick, seg_page], **GPU).then(
-            lambda n: (*on_profile(n), False), profile_dd, [*prof_outputs, reseg])
-        asr_btn.click(h_transcribe, [profile_dd, seg_tick], seg_tick, **GPU).then(on_profile, profile_dd, prof_outputs)
+        _busy_chain(seg_btn, "Potong otomatis", "Memotong…", h_segment, [profile_dd, seg_tick, reseg],
+                    [seg_tick, seg_page], [prof_md],
+                    after=(lambda n: (*on_profile(n), False), profile_dd, [*prof_outputs, reseg]))
+        _busy_chain(asr_btn, "Buat draf transkrip", "Mentranskripsi…", h_transcribe, [profile_dd, seg_tick],
+                    seg_tick, [prof_md], after=(on_profile, profile_dd, prof_outputs))
         seg_tick.change(lambda n: (profile_summary(n), *reference_view(n)), profile_dd, [prof_md, ref_md, ref_audio])
 
         proj_btn.click(h_create_project, [proj_name, profile_dd, proj_text], [project_dd, proj_md])
         project_dd.change(lambda n: (project_summary(n), 0, *h_project_settings(n), None, ""),
                           project_dd, [proj_md, sen_page, pause, cfg, steps, final_audio, merge_md])
-        gen_btn.click(h_generate_all, [project_dd, sen_tick], sen_tick, **GPU).then(project_summary, project_dd, proj_md)
+        _busy_chain(gen_btn, "Generate semua kalimat", "Membuat suara…", h_generate_all, [project_dd, sen_tick],
+                    sen_tick, [proj_md], after=(project_summary, project_dd, proj_md))
         merge_btn.click(h_merge, [project_dd, pause], [final_audio, merge_md])
         cfg.release(h_settings, [project_dd, cfg, steps], None)
         steps.release(h_settings, [project_dd, cfg, steps], None)
