@@ -152,10 +152,12 @@ Pengujian memakai model tiruan, jadi tidak butuh GPU. Struktur kode:
 dari klip referensi; checkpoint LoRA yang ditulis oleh fungsi simpan skrip pelatihan dimuat
 oleh mesin generate (rank 32 terbaca dari `lora_config.json`), LoRA mati menghasilkan suara yang
 identik dengan model dasar, dan LoRA nyala lagi memberi hasil yang sama; alur proyek (generate,
-ulang dengan seed baru, gabungkan) berjalan dengan checkpoint itu. Skrip pelatihan menerima
-konfigurasi dan manifest dari aplikasi dan memasang lapisan LoRA, tetapi **langkah pelatihan
-sendiri hanya bisa berjalan di GPU CUDA** (autocast di skrip VoxCPM khusus CUDA), jadi pelatihan
-penuh baru teruji saat dijalankan di Colab.
+ulang dengan seed baru, gabungkan) berjalan dengan checkpoint itu. Pelatihan LoRA sungguhan lewat
+aplikasi juga berjalan (4 langkah, 4 segmen): loss terbaca dari log, checkpoint tersimpan dan
+dipangkas, **Hentikan** menyimpan lalu berstatus "dihentikan", **Lanjutkan** meneruskan sampai
+"selesai", dan checkpoint hasil latihan dipakai untuk generate. Catatan: di CPU, skrip pelatihan
+VoxCPM hanya bisa jalan dengan penyesuaian khusus uji (model bf16, tanpa autocast CUDA), karena skrip
+aslinya khusus GPU CUDA. Di Colab skrip dipakai apa adanya; kecepatan dan memori GPU belum diukur.
 
 Untuk menjalankan lokal, set `BALIVOICE_ROOT` ke folder data, lalu jalankan
 `python -m balivoice --port 7860`. Tambahkan `--password …` (atau env `BALIVOICE_PASSWORD`) untuk
