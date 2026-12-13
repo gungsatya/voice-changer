@@ -81,6 +81,8 @@ def test_start_runs_to_finished_and_prunes(prof):
     run = training.start_run(prof, num_iters=40, save_interval=20)
     assert run == "run_001"
     info = _wait(prof, run)
+    assert info["checkpoints"] == ["step_0000040", "step_0000020"]  # 39 hidden even before pruning
+    info = _wait(prof, run, until=lambda i: i.get("exit_code") is not None)  # reaper done pruning
     assert info["status"] == "finished" and info["step"] == 40 and info["num_iters"] == 40
     assert info["last_loss"] == pytest.approx(1 / 40)
     assert info["checkpoints"] == ["step_0000040", "step_0000020"]

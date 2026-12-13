@@ -103,6 +103,22 @@ def _update_settings(name: str, cfg, steps, lora=None, checkpoint=None) -> dict:
     return p
 
 
+def set_profile(name: str, profile: str) -> dict:
+    """Switch the project's voice. Sentences already made with the old voice go back to "belum"
+    (their audio is another speaker); LoRA follows the new profile's newest checkpoint."""
+    with storage.LOCK:
+        p = load_project(name)
+        if profile == p["profile"]:
+            return p
+        profiles.get_info(profile)  # raises for an unknown profile
+        ckpts = training.checkpoints(profile)
+        p.update(profile=profile, lora=bool(ckpts), checkpoint=ckpts[0] if ckpts else None)
+        for s in p["sentences"]:
+            s["status"] = "pending"
+        _save(p)
+        return p
+
+
 def update_sentence(name: str, idx: int, *, text: str | None = None, ok: bool | None = None) -> dict:
     with storage.LOCK:
         return _update_sentence(name, idx, text, ok)

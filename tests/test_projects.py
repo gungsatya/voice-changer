@@ -344,3 +344,42 @@ def test_split_attaches_punctuation_only_pieces():
     assert split_sentences("Om Swastyastu. ... Suksma!\n—\n\"") == ["Om Swastyastu. ...", "Suksma! — \""]
     assert split_sentences("... Rahajeng semeng.") == ["Rahajeng semeng."]
     assert split_sentences("Ada 2 kalimat. 3.") == ["Ada 2 kalimat.", "3."]  # digits are speakable
+
+
+def _second_profile(tmp_path, name="Bli_Ketut"):
+    profiles.create_profile(name, make_wav(tmp_path / "q.wav"))
+    profiles.run_segmentation(name, detect=fake_detect)
+    profiles.apply_asr(name, {s["id"]: f"teks {s['id']}" for s in profiles.load_segments(name)})
+    profiles.set_reference(name, profiles.suggest_reference(name))
+    return name
+
+
+def test_set_profile_switches_voice_and_lora(proj, tmp_path):
+    other = _second_profile(tmp_path)
+    _ckpt(other, "run_001", 100)
+    eng = FakeEngine()
+    projects.generate_sentence(proj, 1, eng)
+    projects.update_sentence(proj, 1, ok=True)
+    p = projects.set_profile(proj, other)
+    assert p["profile"] == other and projects.load_project(proj)["profile"] == other
+    # audio made with the old voice must be redone; LoRA follows the new profile
+    assert all(s["status"] == "pending" for s in p["sentences"])
+    assert p["lora"] is True and p["checkpoint"] == "run_001/step_0000100"
+    projects.generate_sentence(proj, 1, eng)
+    assert eng.calls[-1]["ref_wav"] == profiles.get_reference(other)[0]
+
+
+def test_set_profile_same_or_unknown(proj):
+    projects.generate_sentence(proj, 1, FakeEngine())
+    p = projects.set_profile(proj, "Bli_Made")  # unchanged: keep the work
+    assert p["sentences"][0]["status"] == "generated"
+    with pytest.raises(ValueError):
+        projects.set_profile(proj, "Tidak_Ada")
+    assert projects.load_project(proj)["profile"] == "Bli_Made"
+
+
+def test_set_profile_without_checkpoints_turns_lora_off(proj, tmp_path, ready_profile):
+    _ckpt(ready_profile, "run_001", 100)
+    projects.update_settings(proj, lora=True, checkpoint="run_001/step_0000100")
+    p = projects.set_profile(proj, _second_profile(tmp_path))
+    assert p["lora"] is False and p["checkpoint"] is None

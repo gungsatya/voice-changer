@@ -80,8 +80,12 @@ def _steps(d: Path) -> list[int]:
 
 
 def _usable_steps(d: Path) -> list[int]:
-    """Steps worth listing: step 0 is the untrained base the script saves first (pruned after exit)."""
-    return [s for s in _steps(d) if s > 0]
+    """Steps worth listing: step 0 is the untrained base the script saves first, and num_iters-1 a
+    near-copy of the final step; both are pruned after exit, but are hidden before that too."""
+    steps = _steps(d)
+    num_iters = int((storage.read_json(d / "run.json", {}) or {}).get("num_iters") or 0)
+    skip = {0} | ({num_iters - 1} if num_iters in steps else set())
+    return [s for s in steps if s not in skip]
 
 
 def checkpoints(profile: str) -> list[str]:

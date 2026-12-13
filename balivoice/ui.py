@@ -402,6 +402,32 @@ def lora_view(project):
             gr.update(choices=ckpts, value=ckpt, interactive=True))
 
 
+def project_profile_view(project):
+    """'Profil suara proyek' dropdown: the voice an existing project is generated with."""
+    if not project:
+        return gr.update(choices=profiles.list_profiles(), value=None, interactive=False)
+    return gr.update(choices=profiles.list_profiles(), value=projects.load_project(project)["profile"],
+                     interactive=True)
+
+
+def new_project_profile_view(active, current):
+    """'Profil suara' for a new project: keep the user's pick, else follow the active profile."""
+    names = profiles.list_profiles()
+    return gr.update(choices=names, value=current if current in names else (active if active in names else None))
+
+
+@_friendly
+def h_set_project_profile(project, profile, tick):
+    _need(project, "proyek")
+    _need(profile, "profil suara")
+    old = projects.load_project(project)["profile"]
+    projects.set_profile(project, profile)
+    if profile != old:
+        gr.Info(f"Proyek '{project}' sekarang memakai profil {profile}. "
+                "Semua kalimat kembali ke 'belum' — generate ulang dengan suara ini.")
+    return project_summary(project), *lora_view(project), tick + 1
+
+
 @_friendly
 def h_lora_settings(project, lora, ckpt):
     if project:
@@ -538,12 +564,16 @@ def build_app() -> gr.Blocks:
             with gr.Tab("3 · Buat Pidato") as speech_tab:
                 with gr.Row(equal_height=True):
                     project_dd = gr.Dropdown(projects.list_projects(), value=None, label="Proyek pidato", scale=3)
+                    proj_prof_dd = gr.Dropdown(profiles.list_profiles(), value=None, label="Profil suara proyek",
+                                               interactive=False, scale=2,
+                                               info="Ganti untuk memakai suara lain; kalimat perlu di-generate ulang.")
                 with gr.Accordion("Proyek baru", open=False):
                     proj_name = gr.Textbox(label="Nama proyek", placeholder="Pidato_Odalan")
+                    proj_profile = gr.Dropdown(profiles.list_profiles(), value=None, label="Profil suara",
+                                               info="Suara yang dipakai proyek ini (bisa diganti nanti).")
                     proj_text = gr.Textbox(label="Teks pidato bahasa Bali", lines=10,
                                            placeholder="Om Swastyastu. Ida dane sareng sami sane wangiang titiang…")
-                    gr.Markdown("Memakai **profil suara aktif** di atas. Teks dipecah otomatis per kalimat.",
-                                elem_classes="bv-hint")
+                    gr.Markdown("Teks dipecah otomatis per kalimat.", elem_classes="bv-hint")
                     proj_btn = gr.Button("Buat proyek", variant="primary")
                 proj_md = gr.Markdown(project_summary(None))
                 with gr.Row(equal_height=True):
@@ -564,8 +594,12 @@ def build_app() -> gr.Blocks:
                             label = {"pending": "belum", "generated": "sudah", "ok": "OK"}[s["status"]]
                             gr.Markdown(f"**{idx:03d}**  \n{label}", elem_classes="bv-idx", min_height=0)
                             txt = gr.Textbox(s["text"], show_label=False, lines=2, scale=5, interactive=True)
-                            aud = gr.Audio(str(path) if path and s["status"] != "pending" else None,
-                                           type="filepath", interactive=False, show_label=False, scale=3)
+                            if path and s["status"] != "pending":
+                                aud = gr.Audio(str(path), type="filepath", interactive=False, show_label=False, scale=3)
+                            else:  # not an empty gr.Audio: on re-render Gradio keeps its old audio
+                                with gr.Column(scale=3, min_width=160):
+                                    aud = gr.Markdown("Belum ada audio — **Generate** atau **Ulang**.",
+                                                      elem_classes="bv-hint", min_height=0)
                             with gr.Column(scale=1, min_width=110):
                                 ok = gr.Checkbox(s["status"] == "ok", label="OK",
                                                  interactive=s["status"] != "pending")
@@ -614,7 +648,14 @@ def build_app() -> gr.Blocks:
                     seg_tick, [prof_md], after=(on_profile, profile_dd, prof_outputs))
         seg_tick.change(refresh_profile_panels, profile_dd, [prof_md, ref_md, ref_audio])
 
-        proj_btn.click(h_create_project, [proj_name, profile_dd, proj_text], [project_dd, proj_md])
+        proj_btn.click(h_create_project, [proj_name, proj_profile, proj_text], [project_dd, proj_md])
+        for ev in (profile_dd.change, speech_tab.select, demo.load):
+            ev(new_project_profile_view, [profile_dd, proj_profile], proj_profile)
+        project_dd.change(project_profile_view, project_dd, proj_prof_dd)
+        speech_tab.select(project_profile_view, project_dd, proj_prof_dd)
+        proj_prof_dd.input(h_set_project_profile, [project_dd, proj_prof_dd, sen_tick],
+                           [proj_md, lora_cb, ckpt_dd, sen_tick]).failure(
+            project_profile_view, project_dd, proj_prof_dd)
         project_dd.change(lambda n: (project_summary(n), 0, *h_project_settings(n), None, ""),
                           project_dd, [proj_md, sen_page, pause, cfg, steps, final_audio, merge_md])
         _busy_chain(gen_btn, "Generate semua kalimat", "Membuat suara…", h_generate_all, [project_dd, sen_tick],

@@ -351,3 +351,36 @@ def test_row_edits_return_fresh_panels(fakes, tmp_path):
     md, _, _ = ui.h_save_text("Bli_Made", segs[1]["id"], "")
     assert md == ui.profile_summary("Bli_Made")
     assert ref_audio is not None or ref_md
+
+
+def _two_profiles(tmp_path):
+    for name in ("Bli_Made", "Bli_Ketut"):
+        ui.h_create_profile(name, "", str(make_wav(tmp_path / f"{name}.wav")))
+        ui.h_segment(name, 0, False, progress=no_progress)
+        ui.h_transcribe(name, 0, progress=no_progress)
+
+
+def test_new_project_uses_profile_chosen_in_tab3(fakes, tmp_path):
+    _two_profiles(tmp_path)
+    demo = ui.build_app()
+    create = _fns_by_name(demo)["h_create_project"]
+    labels = [getattr(c, "label", None) for c in create.inputs]
+    # the project's voice is picked next to the text, not taken from "Profil suara aktif" at the top
+    assert "Profil suara" in labels and "Profil suara aktif" not in labels
+    ui.h_create_project("pidato1", "Bli_Ketut", "Om Swastyastu.")
+    assert projects.load_project("pidato1")["profile"] == "Bli_Ketut"
+
+
+def test_switch_profile_of_existing_project(fakes, tmp_path):
+    _two_profiles(tmp_path)
+    ui.h_create_project("pidato1", "Bli_Made", "Om Swastyastu. Rahajeng semeng.")
+    ui.h_generate_all("pidato1", 0, progress=no_progress)
+    dd = ui.project_profile_view("pidato1")
+    assert dd["value"] == "Bli_Made" and set(dd["choices"]) == {"Bli_Made", "Bli_Ketut"} and dd["interactive"]
+    md, lora_cb, ckpt_dd, tick = ui.h_set_project_profile("pidato1", "Bli_Ketut", 3)
+    assert "profil Bli_Ketut" in md and tick == 4
+    assert lora_cb["value"] is False and ckpt_dd["choices"] == []
+    assert all(s["status"] == "pending" for s in projects.load_project("pidato1")["sentences"])
+    assert ui.project_profile_view(None)["interactive"] is False
+    demo = ui.build_app()
+    assert "h_set_project_profile" in _fns_by_name(demo)
