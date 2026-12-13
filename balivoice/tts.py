@@ -46,8 +46,14 @@ class Engine:
 
     def _drop(self) -> None:
         self._model = self._lora_cfg = self._lora_path = None
-        gc.collect()
         torch = _torch()
+        if torch is not None:
+            # VoxCPM compiles with torch.compile (CUDA graphs); their memory pools outlive the model
+            # unless dynamo's caches are reset, which would starve a training run of GPU memory.
+            dynamo = getattr(torch, "_dynamo", None)
+            if dynamo is not None:
+                dynamo.reset()
+        gc.collect()
         if torch is not None and torch.cuda.is_available():
             torch.cuda.empty_cache()
 

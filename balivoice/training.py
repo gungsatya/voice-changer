@@ -60,9 +60,15 @@ def _steps(d: Path) -> list[int]:
                   reverse=True) if d.is_dir() else []
 
 
+def _usable_steps(d: Path) -> list[int]:
+    """Steps worth listing: step 0 is the untrained base the script saves first (pruned after exit)."""
+    return [s for s in _steps(d) if s > 0]
+
+
 def checkpoints(profile: str) -> list[str]:
     """All checkpoints of a profile, newest run first, newest step first (`latest/` excluded)."""
-    return [f"{run}/step_{s:07d}" for run in reversed(list_runs(profile)) for s in _steps(run_dir(profile, run))]
+    return [f"{run}/step_{s:07d}" for run in reversed(list_runs(profile))
+            for s in _usable_steps(run_dir(profile, run))]
 
 
 def checkpoint_path(profile: str, ckpt: str) -> Path:
@@ -161,7 +167,7 @@ def run_info(profile: str, run: str) -> dict:
             break
     log = d / ("process.log" if status == "failed" else "train.log")
     return {**meta, "run": run, "status": status, "step": min(step, int(meta.get("num_iters", step) or step)),
-            "last_loss": loss, "checkpoints": [f"step_{s:07d}" for s in _steps(d)],
+            "last_loss": loss, "checkpoints": [f"step_{s:07d}" for s in _usable_steps(d)],
             "log_tail": _tail(log) or _tail(d / "process.log")}
 
 
@@ -195,7 +201,13 @@ def _set_meta(d: Path, **changes) -> dict:
         return meta
 
 
+_REAPERS: dict[str, threading.Thread] = {}
+
+
 def _launch(d: Path) -> None:
+    prev = _REAPERS.get(str(d))
+    if prev is not None:  # the previous process of this run may still be pruning / writing its status
+        prev.join(timeout=120)
     log = open(d / "process.log", "ab")
     env = {**os.environ, "PYTHONUNBUFFERED": "1"}
     proc = subprocess.Popen(TRAIN_CMD(d / "config.yaml"), stdout=log, stderr=subprocess.STDOUT,
@@ -212,9 +224,27 @@ def _launch(d: Path) -> None:
         done = _saved_step(d) >= int(meta["num_iters"])
         status = "failed" if code != 0 else ("finished" if done else "stopped")
         _prune(d, int(meta["num_iters"]))
-        _set_meta(d, status=status, exit_code=code, ended_at=time.strftime("%Y-%m-%d %H:%M:%S"))
+        with storage.LOCK:  # compare-and-set: never overwrite the status of a newer process of this run
+            current = storage.read_json(d / "run.json", {}) or {}
+            if current.get("pid") == proc.pid:
+                _set_meta(d, status=status, exit_code=code, ended_at=time.strftime("%Y-%m-%d %H:%M:%S"))
 
-    threading.Thread(target=reap, daemon=True, name=f"reap-{d.name}").start()
+    t = threading.Thread(target=reap, daemon=True, name=f"reap-{d.name}")
+    _REAPERS[str(d)] = t
+    t.start()
+
+
+def _refresh_pretrained(d: Path) -> None:
+    """The base model path is the VM-local Hugging Face cache: re-resolve it on every resume, since a
+    resumed run usually lives on a new Colab VM whose cache is empty."""
+    import yaml
+
+    cfg_path = d / "config.yaml"
+    cfg = yaml.safe_load(cfg_path.read_text(encoding="utf-8"))
+    cfg["pretrained_path"] = str(PRETRAINED())
+    tmp = cfg_path.with_suffix(".tmp")
+    tmp.write_text(yaml.safe_dump(cfg, sort_keys=False, allow_unicode=True), encoding="utf-8")
+    os.replace(tmp, cfg_path)
 
 
 _START_LOCK = threading.Lock()
@@ -264,6 +294,7 @@ def resume_run(profile: str, run: str) -> None:
         _refuse_if_busy()
         if not (run_dir(profile, run) / "latest").is_dir():
             raise ValueError(f"{run} belum punya checkpoint untuk dilanjutkan — mulai run baru.")
+        _refresh_pretrained(run_dir(profile, run))
         _launch(run_dir(profile, run))
 
 

@@ -51,6 +51,7 @@ def create_project(name: str, profile: str, text: str) -> dict:
     if folder.exists():
         raise ValueError(f"Proyek '{folder.name}' sudah ada.")
     profiles.get_info(profile)
+    ckpts = training.checkpoints(profile)
     sentences = split_sentences(text)
     if not sentences:
         raise ValueError("Teks pidato masih kosong.")
@@ -61,8 +62,8 @@ def create_project(name: str, profile: str, text: str) -> dict:
         "pause_s": 0.4,
         "cfg": 2.0,
         "steps": 10,
-        "lora": False,
-        "checkpoint": None,
+        "lora": bool(ckpts),  # spec §5.5: LoRA on by default once the profile has a checkpoint
+        "checkpoint": ckpts[0] if ckpts else None,
         "sentences": [{"idx": i, "text": t, "seed": None, "file": None, "status": "pending"}
                       for i, t in enumerate(sentences, 1)],
     }

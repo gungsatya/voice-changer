@@ -171,7 +171,7 @@ def test_train_handlers_flow(trainable):
 
     ui.h_create_project("pidato1", prof, "Om Swastyastu. Rahajeng semeng.")
     lora_cb, ckpt_dd = ui.lora_view("pidato1")
-    assert lora_cb["interactive"] is True and lora_cb["value"] is False
+    assert lora_cb["interactive"] is True and lora_cb["value"] is True  # on by default once trained (spec §5.5)
     assert ckpt_dd["choices"] == ["run_001/step_0000020", "run_001/step_0000010"]
     ui.h_lora_settings("pidato1", True, "run_001/step_0000010")
     p = projects.load_project("pidato1")

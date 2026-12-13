@@ -165,3 +165,48 @@ def test_manifest_is_snapshot_per_run(prof):
     second = training.start_run(prof, num_iters=10, save_interval=5)
     _wait(prof, second)
     assert "teks dikoreksi" in (training.run_dir(prof, second) / "manifest.jsonl").read_text(encoding="utf-8")
+
+
+def test_resume_refreshes_pretrained_path(prof, monkeypatch):
+    # The HF cache path is local to the Colab VM; after a dead session the old path no longer exists.
+    monkeypatch.setenv("FAKE_TRAIN_DELAY", "0.03")
+    monkeypatch.setattr(training, "PRETRAINED", lambda: "/old-vm/cache/VoxCPM2")
+    run = training.start_run(prof, num_iters=300, save_interval=100)
+    _wait(prof, run, until=lambda i: i["step"] >= 10)
+    training.stop_run(prof, run)
+    _wait(prof, run)
+    monkeypatch.setattr(training, "PRETRAINED", lambda: "/new-vm/cache/VoxCPM2")
+    training.resume_run(prof, run)
+    cfg = yaml.safe_load((training.run_dir(prof, run) / "config.yaml").read_text())
+    assert cfg["pretrained_path"] == "/new-vm/cache/VoxCPM2"
+    training.stop_run(prof, run)
+    _wait(prof, run)
+
+
+def test_old_reaper_does_not_overwrite_resumed_run(prof, monkeypatch):
+    real_prune = training._prune
+
+    def slow_prune(d, n):
+        time.sleep(1.0)  # Drive FUSE latency
+        real_prune(d, n)
+
+    monkeypatch.setattr(training, "_prune", slow_prune)
+    monkeypatch.setenv("FAKE_TRAIN_DELAY", "0.05")
+    run = training.start_run(prof, num_iters=400, save_interval=100)
+    _wait(prof, run, until=lambda i: i["step"] >= 20)
+    training.stop_run(prof, run)
+    while training.active_run():  # what h_train_stop waits for
+        time.sleep(0.05)
+    training.resume_run(prof, run)  # user clicks Lanjutkan right away
+    time.sleep(1.5)
+    assert training.active_run() == (prof, run)
+    assert training.run_info(prof, run)["status"] == "running"
+
+
+def test_checkpoints_exclude_untrained_step_zero(prof, monkeypatch):
+    monkeypatch.setenv("FAKE_TRAIN_DELAY", "0.05")
+    run = training.start_run(prof, num_iters=400, save_interval=100)
+    _wait(prof, run, until=lambda i: i["step"] >= 5)
+    assert (training.run_dir(prof, run) / "step_0000000").is_dir()  # saved by the trainer, not pruned yet
+    assert training.checkpoints(prof) == []
+    assert "step_0000000" not in training.run_info(prof, run)["checkpoints"]

@@ -315,3 +315,25 @@ def test_engine_rejects_lora_that_loads_nothing(monkeypatch, tmp_root, tmp_path)
     profiles.create_profile("Pr", make_wav(tmp_path / "p.wav"))
     with pytest.raises(RuntimeError, match="tidak cocok"):
         tts.Engine().synthesize("x", tmp_path / "r.wav", "y", seed=1, lora_path=_ckpt("Pr", "run_001", 100))
+
+
+def test_new_project_uses_lora_when_checkpoints_exist(ready_profile):
+    _ckpt(ready_profile, "run_001", 100)
+    p = projects.create_project("pidato2", ready_profile, "Om Swastyastu.")
+    assert p["lora"] is True and p["checkpoint"] == "run_001/step_0000100"
+
+
+def test_engine_unload_resets_compiled_graphs(monkeypatch):
+    import sys
+    import types
+
+    from balivoice import tts
+
+    resets = []
+    fake_torch = types.SimpleNamespace(_dynamo=types.SimpleNamespace(reset=lambda: resets.append(1)),
+                                       cuda=types.SimpleNamespace(is_available=lambda: False))
+    monkeypatch.setitem(sys.modules, "torch", fake_torch)
+    eng = tts.Engine()
+    eng._model = object()
+    eng.unload()
+    assert resets == [1] and eng._model is None
