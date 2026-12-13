@@ -297,3 +297,20 @@ def test_use_toggle_refreshes_summary_wiring(fakes, tmp_path):
     assert "refresh_profile_panels" in fns
     md, ref_md, ref_audio = ui.refresh_profile_panels("Bli_Made")
     assert "Bli_Made" in md and ref_audio
+
+
+def test_deleting_run_used_by_project_falls_back(trainable):
+    ui.h_train_start(trainable, 20, 10, 1e-4, 32, progress=no_progress)
+    _until_done(trainable)
+    ui.h_train_start(trainable, 20, 10, 1e-4, 32, progress=no_progress)
+    _until_done(trainable)
+    ui.h_create_project("pidato1", trainable, "Om Swastyastu.")
+    ui.h_lora_settings("pidato1", True, "run_002/step_0000020")
+    ui.h_delete_run(trainable, "run_002", True)
+    with pytest.raises(gr.Error, match="tidak ditemukan"):  # stale path: clear error, no crash
+        ui.h_generate_all("pidato1", 0, progress=no_progress)
+    lora_cb, ckpt_dd = ui.lora_view("pidato1")  # opening the project in tab 3
+    assert ckpt_dd["value"] == "run_001/step_0000020" and lora_cb["value"] is True
+    ui.h_delete_run(trainable, "run_001", True)
+    lora_cb, _ = ui.lora_view("pidato1")
+    assert lora_cb["value"] is False and projects.load_project("pidato1")["lora"] is False

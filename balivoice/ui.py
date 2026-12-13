@@ -295,7 +295,7 @@ def train_view(name):
         return "", "", [], gr.update(active=False), off, off
     runs = training.list_runs(name)
     if not runs:
-        return ("Belum ada run. Atur iterasi lalu tekan **Latih (run baru)**.", "", [],
+        return ("Belum ada run.", "", [],
                 gr.update(active=False), off, off)
     infos = [training.run_info(name, r) for r in runs]
     last = infos[-1]

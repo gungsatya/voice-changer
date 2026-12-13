@@ -16,6 +16,25 @@ itu Anda bisa membuat pidato bahasa Bali baru hanya dengan mengetik teks. Semuan
 Link berlaku selama sesi Colab hidup. Kalau sesi putus, cukup **Run all** lagi: Anda mendapat
 link baru, dan data Anda tetap ada di Drive.
 
+**Password (disarankan).** Link `gradio.live` bisa dibuka siapa pun yang memilikinya, termasuk
+rekaman Anda di Drive. Isi kolom **PASSWORD** di sel terakhir notebook; aplikasi lalu meminta login
+dengan pengguna `bali` dan password itu.
+
+## Untuk demo
+
+1. Pakai GPU **L4** atau **A100**, lalu **Run all**. Sel 3 butuh beberapa menit di sesi pertama.
+2. Siapkan sebelum demo: profil yang sudah dipotong, dikoreksi, dan dilatih, serta satu proyek
+   pidato yang sudah di-generate. Pelatihan dan unduhan model pertama terlalu lama untuk ditunggu
+   di depan penguji.
+3. Alur yang ditunjukkan:
+   - **1 · Siapkan Data:** segmen, transkrip hasil koreksi, klip referensi.
+   - **2 · Latih:** tabel run, loss, dan checkpoint. Boleh mulai run singkat (100 iterasi) untuk
+     menunjukkan progres langsung, lalu **Hentikan**.
+   - **3 · Buat Pidato:** putar satu kalimat dengan **Pakai LoRA** aktif dan nonaktif sebagai
+     perbandingan, tekan **Ulang** pada satu kalimat, lalu **Gabungkan → WAV**.
+4. Selesai demo: **Runtime → Disconnect and delete runtime** supaya compute unit tidak terus
+   terpakai. Data tetap di Drive.
+
 ## Alur kerja
 
 ### 1 · Siapkan Data
@@ -40,7 +59,7 @@ supaya pelafalan dan logat bahasa Bali melekat pada model.
    ±10 menit, 500 iterasi sudah melihat seluruh data ratusan kali.
 3. Tekan **Latih (run baru)**. Model VoxCPM2 di memori GPU dilepas dulu, lalu pelatihan berjalan
    di latar belakang. Status, loss, dan log diperbarui setiap 5 detik.
-4. **Hentikan** menyimpan checkpoint langkah saat itu. **Lanjutkan run terakhir** melanjutkan dari
+4. Status menampilkan langkah, loss, dan **perkiraan sisa waktu**. **Hentikan** menyimpan checkpoint langkah saat itu. **Lanjutkan run terakhir** melanjutkan dari
    sana, juga setelah sesi Colab terputus (jalankan ulang notebook, pilih profil, buka tab 2).
 5. Selama pelatihan berjalan, transkripsi, pemotongan, dan generate dikunci karena GPU dipakai.
 
@@ -51,7 +70,8 @@ checkpoint, lalu **Ulang** 2–3 kalimat yang sama untuk tiap checkpoint dan ban
 
 **Ruang Drive:** setiap checkpoint berisi bobot LoRA (ukurannya bergantung pada rank; cek di Drive setelah run pertama). File optimizer
 hanya disimpan di checkpoint terbaru dan di `latest/`, untuk melanjutkan. Hapus run yang tidak
-dipakai dari folder `lora/` di Drive bila ruang menipis.
+dipakai lewat **Kelola run → Hapus run** (dengan konfirmasi) bila ruang menipis. Proyek yang
+memakai checkpoint dari run itu otomatis pindah ke checkpoint terbaru yang tersisa.
 
 Kalau pelatihan **gagal** (misalnya GPU kehabisan memori di L4), log terakhir tampil di tab ini.
 Coba runtime A100, atau kecilkan **LoRA rank** di **Lanjutan**.
@@ -82,6 +102,19 @@ Coba runtime A100, atau kecilkan **LoRA rank** di **Lanjutan**.
 - **Teks pidato baru:** gunakan tanda baca biasa. Kalimat yang sangat panjang dipecah otomatis
   di koma.
 
+## Pemecahan masalah
+
+| Gejala | Penyebab dan solusi |
+|---|---|
+| Sel 3 berhenti dengan `GAGAL: lingkungan ASR …` | Instalasi Omnilingual ASR rusak. Jalankan ulang sel 3; lingkungan `/content/asr-env` dihapus dan dipasang ulang. Kalau tetap gagal, salin pesan di bawah "Detail" untuk dilaporkan. |
+| "GPU kehabisan memori" saat generate | Pelatihan atau proses lain masih memakai GPU. Hentikan pelatihan di langkah 2, atau **Runtime → Restart session** lalu jalankan sel 4. |
+| Pelatihan **gagal** dengan `CUDA out of memory` di log | L4 tidak cukup. Pakai A100, atau kecilkan **LoRA rank** (16 atau 8) di **Lanjutan**. |
+| Link `gradio.live` tidak bisa dibuka | Sesi Colab berhenti atau link sudah kedaluwarsa. Jalankan sel 4 lagi untuk link baru. |
+| "Google Drive tidak bisa dibaca/ditulis" | Koneksi Drive di Colab terputus. Jalankan ulang sel 2, lalu sel 4. |
+| Sesi Colab mati saat pelatihan | Jalankan notebook lagi, pilih profil, buka **2 · Latih**: run tampil **dihentikan**. Tekan **Lanjutkan run terakhir**; model dasar diunduh ulang bila perlu. |
+| "Pelatihan sedang berjalan — hentikan dulu" | Satu GPU dipakai bergantian: transkripsi, pemotongan, dan generate menunggu sampai pelatihan dihentikan atau selesai. |
+| Warning Colab "connected to a GPU runtime, but not utilizing the GPU" | Hanya pemberitahuan saat aplikasi menganggur; GPU dipakai saat transkripsi, generate, dan pelatihan. |
+
 ## Struktur data di Drive
 
 ```
@@ -110,7 +143,8 @@ Pengujian memakai model tiruan, jadi tidak butuh GPU. Struktur kode:
   terpisah, `/content/asr-env`.
 
 Untuk menjalankan lokal, set `BALIVOICE_ROOT` ke folder data, lalu jalankan
-`python -m balivoice --port 7860`.
+`python -m balivoice --port 7860`. Tambahkan `--password …` (atau env `BALIVOICE_PASSWORD`) untuk
+meminta login.
 
 ## Etika
 
