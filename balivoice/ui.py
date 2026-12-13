@@ -1,16 +1,18 @@
 """BaliVoice Gradio UI (Bahasa Indonesia). Handlers are module-level so tests can call them."""
 
+import time
 from functools import wraps
 
 import gradio as gr
 
-from . import asr, profiles, projects, storage, tts
+from . import asr, profiles, projects, storage, training, tts
 
 PAGE = 10
 # All GPU/CPU-heavy jobs share one queue so ASR, VAD and TTS never run at the same time.
 # (default_concurrency_limit applies per listener, not globally.)
 GPU = {"concurrency_id": "gpu", "concurrency_limit": 1}
 MIN_TRAIN_S = 5 * 60
+STOP_WAIT_S = 30
 
 # Swappable in tests.
 ENGINE = tts.engine
@@ -57,6 +59,11 @@ def _need(value, what: str):
     if not value:
         raise ValueError(f"Pilih {what} terlebih dahulu.")
     return value
+
+
+def _guard_training():
+    if training.active_run():
+        raise ValueError(training.BUSY)
 
 
 def _fmt_dur(seconds: float) -> str:
@@ -116,6 +123,7 @@ def h_create_profile(name, notes, upload):
 @_friendly
 def h_segment(name, tick, force, progress=gr.Progress()):
     _need(name, "profil")
+    _guard_training()
     progress(0.1, desc="Mendeteksi suara dan memotong rekaman…")
     segs = profiles.run_segmentation(name, detect=DETECT, force=bool(force))
     gr.Info(f"{len(segs)} segmen dibuat.")
@@ -125,6 +133,7 @@ def h_segment(name, tick, force, progress=gr.Progress()):
 @_friendly
 def h_transcribe(name, tick, progress=gr.Progress()):
     _need(name, "profil")
+    _guard_training()
     segs = profiles.load_segments(name)
     if not segs:
         raise ValueError("Potong rekaman terlebih dahulu.")
@@ -223,6 +232,126 @@ def _pager(page, total):
     return page, pages
 
 
+# ---------- training (tab 2) ----------
+STATUS_ID = {"running": "berjalan", "stopped": "dihentikan", "finished": "selesai", "failed": "gagal"}
+
+
+def train_data_summary(name) -> str:
+    if not name:
+        return "Pilih profil di atas."
+    segs = [s for s in profiles.load_segments(name) if s["use"] and s["text"].strip()]
+    secs = sum(s["duration"] for s in segs)
+    line = f"**{name}** · data latih: {len(segs)} segmen · {_fmt_dur(secs)}"
+    if len(segs) < training.MIN_SEGMENTS or secs < training.MIN_SECONDS:
+        line += (f"  \n⚠️ Belum cukup untuk dilatih — minimal {training.MIN_SEGMENTS} segmen dan 3 menit "
+                 "yang dipakai dan bertranskrip (langkah 1).")
+    elif secs < MIN_TRAIN_S:
+        line += "  \nBisa dilatih, tetapi data di bawah 5 menit — hasilnya bisa kurang baik."
+    return line
+
+
+def _run_line(info: dict) -> str:
+    label = STATUS_ID.get(info["status"], info["status"])
+    line = f"**{info['run']}** · {label} · langkah {info['step']} / {info['num_iters']}"
+    if info["last_loss"] is not None:
+        line += f" · loss {info['last_loss']:.4f}"
+    if info["status"] == "running" and info["step"] == 0:
+        line += "  \nMenyiapkan model dan data — pemuatan pertama bisa beberapa menit."
+    elif info["status"] == "failed":
+        line += "  \n⚠️ Pelatihan gagal — lihat log di bawah. Kehabisan memori GPU? Pakai A100 atau kecilkan rank."
+    elif info["status"] == "stopped":
+        line += "  \nTekan **Lanjutkan run terakhir** untuk melanjutkan dari checkpoint terakhir."
+    elif info["status"] == "finished":
+        line += f"  \n{len(info['checkpoints'])} checkpoint siap dipakai di langkah 3."
+    return line
+
+
+def train_view(name):
+    """(status md, log text, runs table, timer update, stop button update, resume button update)."""
+    off = gr.update(interactive=False)
+    if not name:
+        return "", "", [], gr.update(active=False), off, off
+    runs = training.list_runs(name)
+    if not runs:
+        return ("Belum ada run. Atur iterasi lalu tekan **Latih (run baru)**.", "", [],
+                gr.update(active=False), off, off)
+    infos = [training.run_info(name, r) for r in runs]
+    last = infos[-1]
+    running = last["status"] == "running"
+    table = [[i["run"], STATUS_ID.get(i["status"], i["status"]), f"{i['step']} / {i['num_iters']}",
+              len(i["checkpoints"]), i.get("created_at", "")] for i in reversed(infos)]
+    act = training.active_run()
+    can_resume = last["status"] in ("stopped", "failed") and act is None
+    return (_run_line(last), "\n".join(last["log_tail"]), table, gr.update(active=running),
+            gr.update(interactive=running), gr.update(interactive=can_resume))
+
+
+@_friendly
+def h_train_start(name, iters, every, lr, rank, progress=gr.Progress()):
+    _need(name, "profil")
+    progress(0, desc="Menyiapkan data dan model dasar (unduhan pertama bisa beberapa menit)…")
+    if hasattr(ENGINE, "unload"):
+        ENGINE.unload()  # free the GPU for training
+    run = training.start_run(name, num_iters=int(iters), save_interval=int(every), learning_rate=float(lr),
+                             r=int(rank), alpha=int(rank))
+    gr.Info(f"{run} dimulai. Status diperbarui otomatis setiap 5 detik.")
+    return train_view(name)
+
+
+@_friendly
+def h_train_stop(name):
+    _need(name, "profil")
+    act = training.active_run()
+    if not act or act[0] != name:
+        raise ValueError("Tidak ada pelatihan yang berjalan untuk profil ini.")
+    training.stop_run(*act)
+    end = time.time() + STOP_WAIT_S  # the trainer saves the current step before it exits
+    while time.time() < end and training.active_run() == act:
+        time.sleep(0.2)
+    gr.Info("Pelatihan dihentikan; checkpoint langkah terakhir tersimpan di Drive.")
+    return train_view(name)
+
+
+@_friendly
+def h_train_resume(name, progress=gr.Progress()):
+    _need(name, "profil")
+    runs = training.list_runs(name)
+    if not runs:
+        raise ValueError("Belum ada run untuk dilanjutkan.")
+    progress(0, desc="Melanjutkan dari checkpoint terakhir…")
+    if hasattr(ENGINE, "unload"):
+        ENGINE.unload()
+    training.resume_run(name, runs[-1])
+    gr.Info(f"{runs[-1]} dilanjutkan.")
+    return train_view(name)
+
+
+def lora_view(project):
+    """(Pakai LoRA checkbox update, checkpoint dropdown update) for the project's own profile."""
+    if not project:
+        return (gr.update(value=False, interactive=False, info="Pilih proyek dulu."),
+                gr.update(choices=[], value=None, interactive=False))
+    p = projects.load_project(project)
+    ckpts = training.checkpoints(p["profile"])
+    if not ckpts:
+        if p["lora"]:
+            projects.update_settings(project, lora=False)
+        return (gr.update(value=False, interactive=False, info="Belum ada checkpoint — latih di langkah 2."),
+                gr.update(choices=[], value=None, interactive=False))
+    ckpt = p["checkpoint"] if p["checkpoint"] in ckpts else ckpts[0]
+    if ckpt != p["checkpoint"]:
+        projects.update_settings(project, checkpoint=ckpt)
+    return (gr.update(value=p["lora"], interactive=True,
+                      info=f"Profil {p['profile']} · {len(ckpts)} checkpoint. Kalimat lama tidak berubah — Ulang yang perlu."),
+            gr.update(choices=ckpts, value=ckpt, interactive=True))
+
+
+@_friendly
+def h_lora_settings(project, lora, ckpt):
+    if project:
+        projects.update_settings(project, lora=bool(lora), checkpoint=ckpt or "")
+
+
 def _busy_chain(btn, label, busy_label, fn, inputs, outputs, progress_on, after=None):
     """Long GPU job behind a button: the button turns into a disabled "busy" label at once, the
     progress bar is drawn on a visible component (the job itself only outputs hidden State), and
@@ -318,11 +447,34 @@ def build_app() -> gr.Blocks:
                     next_b.click(lambda: page + 1, None, seg_page)
 
             # ---------------- 2 · Latih ----------------
-            with gr.Tab("2 · Latih"):
-                gr.Markdown("Pelatihan LoRA tersedia di Tahap 2.")
+            with gr.Tab("2 · Latih") as train_tab:
+                gr.Markdown("Latih **LoRA** VoxCPM2 dari segmen yang dipakai di langkah 1, agar pelafalan dan "
+                            "logat bahasa Bali melekat. Setiap **Latih** membuat run baru di Drive; run lama "
+                            "tidak ditimpa.", elem_classes="bv-hint")
+                train_data_md = gr.Markdown()
+                with gr.Row():
+                    iters = gr.Slider(100, 2000, value=500, step=100, label="Jumlah iterasi")
+                    every = gr.Slider(50, 500, value=100, step=50, label="Simpan checkpoint setiap")
+                with gr.Accordion("Lanjutan", open=False):
+                    with gr.Row():
+                        lr = gr.Number(1e-4, label="Learning rate", minimum=1e-6, maximum=1e-3, step=1e-5)
+                        rank = gr.Dropdown([8, 16, 32, 64], value=32, label="LoRA rank",
+                                           info="Lebih kecil = lebih hemat memori GPU.")
+                with gr.Row(equal_height=True):
+                    train_btn = gr.Button("Latih (run baru)", variant="primary", scale=2)
+                    stop_btn = gr.Button("Hentikan", interactive=False, scale=1)
+                    resume_btn = gr.Button("Lanjutkan run terakhir", interactive=False, scale=1)
+                train_md = gr.Markdown()
+                train_log = gr.Code(label="Log terakhir", language=None, lines=8, interactive=False)
+                runs_table = gr.Dataframe(headers=["Run", "Status", "Langkah", "Checkpoint", "Dibuat"],
+                                          datatype=["str", "str", "str", "number", "str"],
+                                          interactive=False, label="Semua run")
+                gr.Markdown("Dengarkan hasil tiap checkpoint di langkah 3 — checkpoint terakhir belum tentu "
+                            "yang terbaik.", elem_classes="bv-hint")
+                train_timer = gr.Timer(5, active=False)
 
             # ---------------- 3 · Buat Pidato ----------------
-            with gr.Tab("3 · Buat Pidato"):
+            with gr.Tab("3 · Buat Pidato") as speech_tab:
                 with gr.Row(equal_height=True):
                     project_dd = gr.Dropdown(projects.list_projects(), value=None, label="Proyek pidato", scale=3)
                 with gr.Accordion("Proyek baru", open=False):
@@ -333,6 +485,9 @@ def build_app() -> gr.Blocks:
                                 elem_classes="bv-hint")
                     proj_btn = gr.Button("Buat proyek", variant="primary")
                 proj_md = gr.Markdown(project_summary(None))
+                with gr.Row(equal_height=True):
+                    lora_cb = gr.Checkbox(False, label="Pakai LoRA", interactive=False, scale=1)
+                    ckpt_dd = gr.Dropdown([], value=None, label="Checkpoint", interactive=False, scale=2)
                 gen_btn = gr.Button("Generate semua kalimat", variant="primary")
 
                 @gr.render(inputs=[project_dd, sen_page, sen_tick])
@@ -404,6 +559,27 @@ def build_app() -> gr.Blocks:
         _busy_chain(gen_btn, "Generate semua kalimat", "Membuat suara…", h_generate_all, [project_dd, sen_tick],
                     sen_tick, [proj_md], after=(project_summary, project_dd, proj_md))
         merge_btn.click(h_merge, [project_dd, pause], [final_audio, merge_md])
+        project_dd.change(lora_view, project_dd, [lora_cb, ckpt_dd])
+        speech_tab.select(lora_view, project_dd, [lora_cb, ckpt_dd])
+        lora_cb.input(h_lora_settings, [project_dd, lora_cb, ckpt_dd], None)
+        ckpt_dd.input(h_lora_settings, [project_dd, lora_cb, ckpt_dd], None)
+
+        train_outputs = [train_md, train_log, runs_table, train_timer, stop_btn, resume_btn]
+
+        def on_train_profile(name):
+            return train_data_summary(name), *train_view(name)
+
+        profile_dd.change(on_train_profile, profile_dd, [train_data_md, *train_outputs])
+        train_tab.select(on_train_profile, profile_dd, [train_data_md, *train_outputs])
+        train_timer.tick(train_view, profile_dd, train_outputs, show_progress="hidden")
+        _busy_chain(train_btn, "Latih (run baru)", "Menyiapkan…", h_train_start,
+                    [profile_dd, iters, every, lr, rank], train_outputs, [train_md])
+        stop_btn.click(h_train_stop, profile_dd, train_outputs)
+        # Not _busy_chain: its restore would re-enable "Lanjutkan" after train_view disabled it for the
+        # now-running run. Only a failure gives the button back.
+        resumed = resume_btn.click(lambda: gr.update(interactive=False), None, resume_btn, queue=False).then(
+            h_train_resume, profile_dd, train_outputs, show_progress="full", show_progress_on=[train_md], **GPU)
+        resumed.failure(lambda: gr.update(interactive=True), None, resume_btn, queue=False)
         cfg.release(h_settings, [project_dd, cfg, steps], None)
         steps.release(h_settings, [project_dd, cfg, steps], None)
 

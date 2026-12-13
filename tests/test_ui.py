@@ -3,12 +3,23 @@ import gradio as gr
 import pytest
 import soundfile as sf
 
-from balivoice import profiles, projects, ui
+import sys
+import time
+from pathlib import Path
+
+from balivoice import profiles, projects, training, ui
 from helpers import fake_detect, make_wav
 
 
 class FakeEngine:
+    def __init__(self):
+        self.calls, self.unloads = [], 0
+
+    def unload(self):
+        self.unloads += 1
+
     def synthesize(self, text, ref_wav, prompt_text, seed, **kw):
+        self.calls.append(kw)
         return np.full(24000, 0.1, dtype=np.float32), 48000
 
 
@@ -117,3 +128,99 @@ def test_long_jobs_mark_button_busy_then_restore(fakes):
         restore_on_fail = [f for f in chain if not f.inputs and f.trigger_only_on_failure
                            and f.fn() == {"value": label, "interactive": True, "__type__": "update"}]
         assert restore_on_fail, label
+
+
+FAKE_TRAIN = Path(__file__).with_name("fake_train.py")
+
+
+@pytest.fixture
+def trainable(fakes, tmp_path, monkeypatch):
+    monkeypatch.setattr(training, "TRAIN_CMD", lambda cfg: [sys.executable, str(FAKE_TRAIN), "--config_path", str(cfg)])
+    monkeypatch.setattr(training, "PRETRAINED", lambda: "/fake/VoxCPM2")
+    monkeypatch.setenv("FAKE_TRAIN_DELAY", "0.01")
+    profiles.create_profile("Bli_Made", make_wav(tmp_path / "p.wav", 5), "")
+    segs = [{"id": i, "file": f"{i:04d}.wav", "start": 0.0, "end": 9.0, "duration": 9.0,
+             "asr_text": "", "text": f"kalimat {i}", "use": True} for i in range(1, 26)]
+    profiles.save_segments("Bli_Made", segs)
+    profiles.set_reference("Bli_Made", 1)
+    yield "Bli_Made"
+    if (act := training.active_run()):
+        training.stop_run(*act)
+
+
+def _until_done(profile, timeout=15):
+    end = time.time() + timeout
+    while time.time() < end:
+        view = ui.train_view(profile)
+        if "berjalan" not in view[0]:
+            return view
+        time.sleep(0.05)
+    raise AssertionError(view[0])
+
+
+def test_train_handlers_flow(trainable):
+    prof = trainable
+    md, log, table, timer, stop_b, resume_b = ui.h_train_start(prof, 20, 10, 1e-4, 32, progress=no_progress)
+    assert ui.ENGINE.unloads == 1
+    assert "run_001" in md and timer["active"] is True and stop_b["interactive"] is True
+    md, log, table, timer, stop_b, resume_b = _until_done(prof)
+    assert "selesai" in md and "20 / 20" in md and timer["active"] is False
+    assert resume_b["interactive"] is False and stop_b["interactive"] is False
+    assert table[0][:3] == ["run_001", "selesai", "20 / 20"]
+    assert any("[train] step 19" in line for line in log.splitlines())
+
+    ui.h_create_project("pidato1", prof, "Om Swastyastu. Rahajeng semeng.")
+    lora_cb, ckpt_dd = ui.lora_view("pidato1")
+    assert lora_cb["interactive"] is True and lora_cb["value"] is False
+    assert ckpt_dd["choices"] == ["run_001/step_0000020", "run_001/step_0000010"]
+    ui.h_lora_settings("pidato1", True, "run_001/step_0000010")
+    p = projects.load_project("pidato1")
+    assert p["lora"] is True and p["checkpoint"] == "run_001/step_0000010"
+    ui.h_generate_all("pidato1", 0, progress=no_progress)
+    assert ui.ENGINE.calls[-1]["lora_path"] == training.run_dir(prof, "run_001") / "step_0000010"
+
+
+def test_train_stop_and_resume_handlers(trainable, monkeypatch):
+    monkeypatch.setenv("FAKE_TRAIN_DELAY", "0.03")
+    ui.h_train_start(trainable, 300, 100, 1e-4, 32, progress=no_progress)
+    time.sleep(1.0)
+    md, *_, stop_b, resume_b = ui.h_train_stop(trainable)  # waits for the checkpoint save, no stale "berjalan"
+    assert "dihentikan" in md and resume_b["interactive"] is True and stop_b["interactive"] is False
+    monkeypatch.setenv("FAKE_TRAIN_DELAY", "0.002")
+    md, *_ = ui.h_train_resume(trainable, progress=no_progress)
+    assert "berjalan" in md
+    assert "selesai" in _until_done(trainable)[0]
+
+
+def test_train_start_refused_with_little_data(trainable):
+    profiles.save_segments(trainable, profiles.load_segments(trainable)[:5])
+    with pytest.raises(gr.Error, match="terlalu sedikit"):
+        ui.h_train_start(trainable, 20, 10, 1e-4, 32, progress=no_progress)
+    assert "minimal 20 segmen" in ui.train_data_summary(trainable)
+
+
+def test_asr_refused_while_training(fakes, monkeypatch, tmp_path):
+    ui.h_create_profile("Bli_Made", "", str(make_wav(tmp_path / "p.wav")))
+    ui.h_segment("Bli_Made", 0, False, progress=no_progress)
+    monkeypatch.setattr(training, "active_run", lambda: ("Bli_Made", "run_001"))
+    with pytest.raises(gr.Error, match="Pelatihan sedang berjalan"):
+        ui.h_transcribe("Bli_Made", 0, progress=no_progress)
+    with pytest.raises(gr.Error, match="Pelatihan sedang berjalan"):
+        ui.h_segment("Bli_Made", 0, True, progress=no_progress)
+
+
+def test_lora_view_without_checkpoints_forces_off(trainable):
+    ui.h_create_project("pidato1", trainable, "Om Swastyastu.")
+    projects.update_settings("pidato1", lora=True)
+    lora_cb, ckpt_dd = ui.lora_view("pidato1")
+    assert lora_cb["interactive"] is False and lora_cb["value"] is False
+    assert "Belum ada checkpoint" in lora_cb["info"]
+    assert projects.load_project("pidato1")["lora"] is False
+
+
+def test_resume_button_not_reenabled_after_success(fakes):
+    demo = ui.build_app()
+    btn = next(b for b in demo.blocks.values() if isinstance(b, gr.Button) and b.value == "Lanjutkan run terakhir")
+    chain = [f for f in demo.fns.values() if btn in f.outputs and not f.inputs]
+    enable = [f for f in chain if f.fn().get("interactive") is True]
+    assert enable and all(f.trigger_only_on_failure for f in enable)

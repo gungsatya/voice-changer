@@ -32,18 +32,42 @@ link baru, dan data Anda tetap ada di Drive.
    **Jadikan referensi** kalau ada yang lebih baik. Klip ini menentukan warna suara hasil.
 
 ### 2 · Latih
-Pelatihan LoRA khusus bahasa Bali akan tersedia di Tahap 2. Untuk sekarang generate memakai
-kloning tanpa pelatihan, sehingga pelafalannya bisa terdengar agak seperti bahasa Indonesia.
+Tab ini melatih **LoRA** VoxCPM2 dari segmen yang dicentang **Pakai** dan sudah bertranskrip,
+supaya pelafalan dan logat bahasa Bali melekat pada model.
+
+1. **Cek data latih** di bagian atas tab. Minimal 20 segmen dan 3 menit; 5 menit lebih baik.
+2. **Jumlah iterasi** (default 500) dan **Simpan checkpoint setiap** (default 100). Dengan data
+   ±10 menit, 500 iterasi sudah melihat seluruh data ratusan kali.
+3. Tekan **Latih (run baru)**. Model VoxCPM2 di memori GPU dilepas dulu, lalu pelatihan berjalan
+   di latar belakang. Status, loss, dan log diperbarui setiap 5 detik.
+4. **Hentikan** menyimpan checkpoint langkah saat itu. **Lanjutkan run terakhir** melanjutkan dari
+   sana, juga setelah sesi Colab terputus (jalankan ulang notebook, pilih profil, buka tab 2).
+5. Selama pelatihan berjalan, transkripsi, pemotongan, dan generate dikunci karena GPU dipakai.
+
+**Memilih checkpoint dengan telinga:** checkpoint terakhir belum tentu yang terbaik; dengan data
+sedikit, model bisa mulai "menghafal" rekaman. Di langkah 3, centang **Pakai LoRA**, pilih
+checkpoint, lalu **Ulang** 2–3 kalimat yang sama untuk tiap checkpoint dan bandingkan. Matikan
+**Pakai LoRA** untuk mendengar hasil tanpa pelatihan sebagai pembanding.
+
+**Ruang Drive:** setiap checkpoint berisi bobot LoRA (ukurannya bergantung pada rank; cek di Drive setelah run pertama). File optimizer
+hanya disimpan di checkpoint terbaru dan di `latest/`, untuk melanjutkan. Hapus run yang tidak
+dipakai dari folder `lora/` di Drive bila ruang menipis.
+
+Kalau pelatihan **gagal** (misalnya GPU kehabisan memori di L4), log terakhir tampil di tab ini.
+Coba runtime A100, atau kecilkan **LoRA rank** di **Lanjutan**.
 
 ### 3 · Buat Pidato
 1. **Proyek baru:** tempel teks pidato. Teks dipecah otomatis per kalimat.
-2. **Generate semua kalimat.** Setiap kalimat langsung tersimpan, jadi kalau proses terhenti,
+2. **Pakai LoRA** dan **Checkpoint** (setelah ada hasil latihan di langkah 2): pilih checkpoint
+   profil proyek ini. Mengganti checkpoint tidak mengubah kalimat yang sudah jadi; tekan **Ulang**
+   untuk kalimat yang ingin dibuat ulang.
+3. **Generate semua kalimat.** Setiap kalimat langsung tersimpan, jadi kalau proses terhenti,
    cukup tekan lagi.
-3. Dengarkan per kalimat:
+4. Dengarkan per kalimat:
    - edit teks bila perlu;
    - tekan **Ulang** untuk versi lain;
    - centang **OK** untuk yang sudah bagus.
-4. Atur **jeda antarkalimat**, lalu tekan **Gabungkan → WAV**. Hasilnya `final.wav` (48 kHz) di
+5. Atur **jeda antarkalimat**, lalu tekan **Gabungkan → WAV**. Hasilnya `final.wav` (48 kHz) di
    `MyDrive/BaliVoice/projects/<nama>/`.
 
 ## Tips rekaman dan transkrip
@@ -63,6 +87,8 @@ kloning tanpa pelatihan, sehingga pelafalannya bisa terdengar agak seperti bahas
 ```
 MyDrive/BaliVoice/
   profiles/<profil>/   profile.json, source.wav, segments/*.wav, segments.json
+    lora/run_001/      run.json, config.yaml, manifest.jsonl, train.log, process.log,
+                       step_0000100/ … (checkpoint), latest/ (untuk melanjutkan)
   projects/<proyek>/   project.json, sentences/*.wav, final.wav
 ```
 
@@ -78,6 +104,8 @@ python -m pytest -q
 
 Pengujian memakai model tiruan, jadi tidak butuh GPU. Struktur kode:
 - `balivoice/`: paket aplikasi.
+- `balivoice/vendor/train_voxcpm_finetune.py`: skrip pelatihan VoxCPM tag `2.0.3` (Apache-2.0),
+  disalin apa adanya karena versi di branch `main` VoxCPM tidak cocok dengan pip `voxcpm==2.0.3`.
 - `scripts/setup_colab.sh`: instalasi di Colab. Omnilingual ASR dipasang di virtualenv
   terpisah, `/content/asr-env`.
 
