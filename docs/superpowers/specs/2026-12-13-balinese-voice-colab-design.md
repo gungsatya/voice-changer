@@ -73,8 +73,10 @@ Antarmuka **Gradio** dibuka lewat link sementara yang dicetak notebook.
   lebih lambat atau tidak muat untuk pelatihan. Aplikasi mendeteksi GPU dan memberi peringatan bila T4.
 - Hanya satu GPU. Model ASR, proses pelatihan, dan model generate **tidak boleh** memakan VRAM
   bersamaan: model sebelumnya harus dilepas sebelum tahap berikutnya.
-- Omnilingual ASR (berbasis fairseq2) **mungkin bentrok** versi PyTorch dengan VoxCPM. Jika bentrok,
-  ASR dijalankan di **virtualenv terpisah** sebagai subprocess, dan berkomunikasi lewat file JSON.
+- Omnilingual ASR (berbasis fairseq2) **mungkin bentrok** versi PyTorch dengan VoxCPM.
+  *(Keputusan builder/Claude)* Karena uji GPU sungguhan mahal dan lambat, ASR **selalu** dijalankan
+  di **virtualenv terpisah** sebagai subprocess yang menulis hasil ke file JSON, tanpa menunggu bukti
+  bentrok. Proses yang selesai otomatis melepaskan VRAM-nya.
 - Link `gradio.live` bersifat sementara. Semua state harus bisa dipulihkan dari Drive saat app dimulai ulang.
 - Drive yang di-mount di `/content/drive` lambat untuk I/O kecil yang sangat banyak. Tulis file utuh
   secara atomik (tulis ke `.tmp` lalu rename), jangan append per baris ke Drive.
@@ -118,9 +120,8 @@ MyDrive/BaliVoice/
     source.wav            rekaman asli
     segments/0001.wav …   potongan 16 kHz mono
     segments.json         per segmen: id, file, mulai/selesai, durasi, teks_asr, teks (hasil edit), pakai (bool)
-    train/manifest.jsonl  dibangun ulang dari segments.json setiap kali pelatihan dimulai
-    train/config.yaml
-    lora/                 save_path pelatihan VoxCPM (latest/, step_XXXX/, train.log)
+    lora/run_001/ …       satu folder per sesi pelatihan = save_path VoxCPM
+                          (latest/, step_XXXX/, train.log, config.yaml, manifest.jsonl)
   projects/<nama_proyek>/
     project.json          profil, checkpoint, sakelar LoRA, jeda, daftar kalimat
                           (teks, seed, file, status ok/belum)
@@ -165,8 +166,14 @@ Semua JSON ditulis secara atomik.
   Tampilan ini diperbarui berkala dan tetap benar setelah browser di-refresh, karena dibaca dari
   status proses dan `train.log`.
 - Tombol **Hentikan** mengirim SIGINT; skrip VoxCPM menyimpan checkpoint.
-  Tombol **Lanjutkan** menjalankan ulang dengan `save_path` yang sama, sehingga melanjutkan otomatis
-  dari `latest/`. Hal yang sama berlaku bila sesi Colab putus.
+- *(Keputusan builder/Claude)* **Latih** selalu membuat **run baru** `lora/run_NNN/` dengan
+  manifest dan config miliknya sendiri. Run lama tidak pernah ditimpa atau dihapus otomatis,
+  sehingga proyek pidato yang menunjuk ke checkpoint lama tetap berfungsi, dan mengubah rank atau
+  learning rate tidak bentrok dengan checkpoint lama.
+- **Lanjutkan** hanya muncul untuk run terakhir yang belum mencapai jumlah iterasinya. Ia menjalankan
+  ulang skrip dengan `save_path` dan config run itu, sehingga VoxCPM melanjutkan dari `latest/`.
+  Ini juga jalan pemulihan bila sesi Colab putus.
+- Run bisa dihapus manual (dengan konfirmasi) bila Drive penuh.
 - Pengaturan dasar terlihat: jumlah iterasi. Pengaturan lanjutan dalam accordion: learning rate,
   rank LoRA, interval simpan.
 - Checkpoint disimpan berkala (mis. setiap 250 langkah) agar pengguna bisa memilih checkpoint yang
@@ -174,7 +181,7 @@ Semua JSON ditulis secara atomik.
 
 ### 5.5 Langkah 3 — Buat Pidato
 
-1. Pilih profil, checkpoint (default: terbaru), dan sakelar **Pakai LoRA** (default aktif bila ada
+1. Pilih profil, checkpoint (daftar `run_NNN / step_XXXX`, default: checkpoint terakhir dari run terbaru), dan sakelar **Pakai LoRA** (default aktif bila ada
    checkpoint; bila belum ada, otomatis nonaktif dengan keterangan). Beri nama proyek, lalu tempel teks.
 2. **Pecah kalimat:** dipisah di `.`, `!`, `?`, dan baris baru. Kalimat sangat panjang (lebih dari
    ±200 karakter) dipecah lagi di koma.
@@ -236,7 +243,6 @@ Builder memutuskan, lalu mencatat keputusannya di rencana:
 - parameter VAD yang persis;
 - ukuran model Omnilingual ASR (CTC vs LLM, 300M–7B), dengan default yang muat di L4 dan fallback
   ke model lebih kecil bila VRAM kurang;
-- apakah ASR butuh venv terpisah (ditentukan setelah dicoba);
 - default jumlah iterasi pelatihan dan interval checkpoint;
 - apakah kolom `ref_audio` diisi klip referensi di manifest agar pelatihan meniru kondisi saat generate;
 - apakah cache model disimpan di Drive;
