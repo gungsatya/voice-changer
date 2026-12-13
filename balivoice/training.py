@@ -1,0 +1,275 @@
+"""LoRA training runs: one folder per run under profiles/<p>/lora/run_NNN on Drive.
+
+The VoxCPM 2.0.3 fine-tuning script runs as a background subprocess in its own session. Status
+lives in run.json and is reconciled with reality on every read: a "running" run whose process is
+gone (Colab restarted) reads as stopped, or finished if its last checkpoint reached num_iters.
+"""
+
+import json
+import os
+import re
+import shutil
+import signal
+import subprocess
+import sys
+import threading
+import time
+from pathlib import Path
+from typing import Callable
+
+from . import profiles, storage
+
+MIN_SEGMENTS = 20
+MIN_SECONDS = 180.0
+LOG_TAIL = 8
+RUN_RE = re.compile(r"^run_(\d{3})$")
+STEP_RE = re.compile(r"^step_(\d{7})$")
+LOG_RE = re.compile(r"\[train\] step (\d+): loss/diff: ([0-9.eE+-]+)")
+SCRIPT = Path(__file__).with_name("vendor") / "train_voxcpm_finetune.py"
+BUSY = "Pelatihan sedang berjalan — hentikan dulu di langkah 2."
+
+
+def _default_pretrained() -> str:
+    from huggingface_hub import snapshot_download
+
+    return snapshot_download("openbmb/VoxCPM2")
+
+
+TRAIN_CMD: Callable[[Path], list[str]] = lambda cfg: [sys.executable, str(SCRIPT), "--config_path", str(cfg)]
+PRETRAINED: Callable[[], str] = _default_pretrained
+
+
+# ---------- paths ----------
+def _lora_dir(profile: str) -> Path:
+    return storage.profile_dir(profile) / "lora"
+
+
+def run_dir(profile: str, run: str) -> Path:
+    if not RUN_RE.match(run or ""):
+        raise ValueError(f"Nama run tidak valid: {run!r}")
+    return _lora_dir(profile) / run
+
+
+def list_runs(profile: str) -> list[str]:
+    d = _lora_dir(profile)
+    return sorted(p.name for p in d.iterdir() if p.is_dir() and RUN_RE.match(p.name)) if d.is_dir() else []
+
+
+def _steps(d: Path) -> list[int]:
+    return sorted((int(m.group(1)) for p in d.iterdir() if p.is_dir() and (m := STEP_RE.match(p.name))),
+                  reverse=True) if d.is_dir() else []
+
+
+def checkpoints(profile: str) -> list[str]:
+    """All checkpoints of a profile, newest run first, newest step first (`latest/` excluded)."""
+    return [f"{run}/step_{s:07d}" for run in reversed(list_runs(profile)) for s in _steps(run_dir(profile, run))]
+
+
+def checkpoint_path(profile: str, ckpt: str) -> Path:
+    run, _, step = (ckpt or "").partition("/")
+    if not STEP_RE.match(step):
+        raise ValueError(f"Checkpoint tidak valid: {ckpt!r}")
+    path = run_dir(profile, run) / step
+    if not path.is_dir():
+        raise ValueError(f"Checkpoint {ckpt} tidak ditemukan di Drive.")
+    return path
+
+
+# ---------- data ----------
+def build_manifest(profile: str, dest: Path) -> int:
+    segs = [s for s in profiles.load_segments(profile) if s["use"] and s["text"].strip()]
+    seconds = sum(s["duration"] for s in segs)
+    if len(segs) < MIN_SEGMENTS:
+        raise ValueError(f"Data latih terlalu sedikit: {len(segs)} segmen dipakai, minimal {MIN_SEGMENTS} segmen "
+                         "bertranskrip. Koreksi dan centang lebih banyak segmen di langkah 1.")
+    if seconds < MIN_SECONDS:
+        raise ValueError(f"Data latih terlalu sedikit: {seconds / 60:.1f} menit dipakai, minimal 3 menit. "
+                         "Koreksi dan centang lebih banyak segmen di langkah 1.")
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    rows = [{"audio": str(profiles.segment_path(profile, s).resolve()), "text": s["text"].strip(),
+             "duration": s["duration"]} for s in segs]
+    tmp = dest.with_suffix(".tmp")
+    tmp.write_text("".join(json.dumps(r, ensure_ascii=False) + "\n" for r in rows), encoding="utf-8")
+    os.replace(tmp, dest)
+    return len(rows)
+
+
+def write_config(dest: Path, *, pretrained_path: str, manifest: Path, save_path: Path, num_iters: int,
+                 save_interval: int, learning_rate: float, r: int, alpha: int) -> None:
+    import yaml
+
+    cfg = {
+        "pretrained_path": str(pretrained_path), "train_manifest": str(manifest), "val_manifest": "",
+        "sample_rate": 16000, "out_sample_rate": 48000,
+        "batch_size": 2, "grad_accum_steps": 8, "num_workers": 2,
+        "num_iters": int(num_iters), "max_steps": int(num_iters), "log_interval": 10,
+        "valid_interval": int(num_iters) + 1, "save_interval": int(save_interval),
+        "learning_rate": float(learning_rate), "weight_decay": 0.01, "warmup_steps": 50,
+        "max_batch_tokens": 8192, "max_grad_norm": 1.0,
+        "save_path": str(save_path), "tensorboard": str(Path(save_path) / "logs"),
+        "lambdas": {"loss/diff": 1.0, "loss/stop": 1.0},
+        "lora": {"enable_lm": True, "enable_dit": True, "enable_proj": False,
+                 "r": int(r), "alpha": int(alpha), "dropout": 0.0},
+    }
+    dest.write_text(yaml.safe_dump(cfg, sort_keys=False, allow_unicode=True), encoding="utf-8")
+
+
+# ---------- status ----------
+def _alive(pid) -> bool:
+    if not pid:
+        return False
+    try:
+        os.kill(int(pid), 0)
+    except (ProcessLookupError, PermissionError, ValueError):
+        return False
+    try:  # a zombie (exited, not yet reaped) is not alive
+        with open(f"/proc/{int(pid)}/stat") as f:
+            return f.read().split(")")[-1].split()[0] != "Z"
+    except OSError:
+        return True
+
+
+def _saved_step(d: Path) -> int:
+    state = storage.read_json(d / "latest" / "training_state.json", {}) or {}
+    return int(state.get("step", 0))
+
+
+def _tail(path: Path, n: int = LOG_TAIL) -> list[str]:
+    if not path.exists():
+        return []
+    with open(path, "rb") as f:
+        f.seek(max(0, f.seek(0, 2) - 64 * 1024))
+        lines = f.read().decode("utf-8", "replace").splitlines()
+    return [l.rstrip() for l in lines if l.strip()][-n:]
+
+
+def _live_status(d: Path, meta: dict) -> str:
+    status = meta.get("status", "stopped")
+    if status == "running" and not _alive(meta.get("pid")):
+        return "finished" if _saved_step(d) >= int(meta.get("num_iters", 0)) else "stopped"
+    return status
+
+
+def run_info(profile: str, run: str) -> dict:
+    d = run_dir(profile, run)
+    meta = storage.read_json(d / "run.json", {}) or {}
+    status = _live_status(d, meta)
+    step, loss = _saved_step(d), None
+    for line in reversed(_tail(d / "train.log", 50)):
+        if m := LOG_RE.search(line):
+            step, loss = max(step, int(m.group(1)) + 1), float(m.group(2))
+            break
+    log = d / ("process.log" if status == "failed" else "train.log")
+    return {**meta, "run": run, "status": status, "step": min(step, int(meta.get("num_iters", step) or step)),
+            "last_loss": loss, "checkpoints": [f"step_{s:07d}" for s in _steps(d)],
+            "log_tail": _tail(log) or _tail(d / "process.log")}
+
+
+def active_run() -> tuple[str, str] | None:
+    for profile in profiles.list_profiles():
+        for run in list_runs(profile):
+            meta = storage.read_json(run_dir(profile, run) / "run.json", {}) or {}
+            if meta.get("status") == "running" and _alive(meta.get("pid")):
+                return profile, run
+    return None
+
+
+# ---------- process ----------
+def _prune(d: Path, num_iters: int) -> None:
+    steps = _steps(d)
+    if len(steps) > 1:
+        # step 0 is the untrained base model, and num_iters - 1 duplicates num_iters
+        drop = {0} | ({num_iters - 1} if num_iters in steps else set())
+        for s in steps[1:]:
+            if s in drop:
+                shutil.rmtree(d / f"step_{s:07d}", ignore_errors=True)
+            else:
+                for f in ("optimizer.pth", "scheduler.pth"):
+                    (d / f"step_{s:07d}" / f).unlink(missing_ok=True)
+
+
+def _set_meta(d: Path, **changes) -> dict:
+    with storage.LOCK:
+        meta = {**(storage.read_json(d / "run.json", {}) or {}), **changes}
+        storage.write_json(d / "run.json", meta)
+        return meta
+
+
+def _launch(d: Path) -> None:
+    log = open(d / "process.log", "ab")
+    env = {**os.environ, "PYTHONUNBUFFERED": "1"}
+    proc = subprocess.Popen(TRAIN_CMD(d / "config.yaml"), stdout=log, stderr=subprocess.STDOUT,
+                            stdin=subprocess.DEVNULL, start_new_session=True, env=env, cwd=str(d))
+    log.close()
+    meta = _set_meta(d, status="running", pid=proc.pid, exit_code=None)
+
+    def reap():
+        code = proc.wait()
+        try:  # leftover dataloader workers of a stopped run
+            os.killpg(proc.pid, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError):
+            pass
+        done = _saved_step(d) >= int(meta["num_iters"])
+        status = "failed" if code != 0 else ("finished" if done else "stopped")
+        _prune(d, int(meta["num_iters"]))
+        _set_meta(d, status=status, exit_code=code, ended_at=time.strftime("%Y-%m-%d %H:%M:%S"))
+
+    threading.Thread(target=reap, daemon=True, name=f"reap-{d.name}").start()
+
+
+_START_LOCK = threading.Lock()
+
+
+def _refuse_if_busy() -> None:
+    if active_run():
+        raise ValueError("Pelatihan lain sedang berjalan — hentikan dulu sebelum memulai yang baru.")
+
+
+def start_run(profile: str, *, num_iters: int = 500, save_interval: int = 100, learning_rate: float = 1e-4,
+              r: int = 32, alpha: int = 32, pretrained_path: str | None = None) -> str:
+    with _START_LOCK:
+        _refuse_if_busy()
+        runs = list_runs(profile)
+        run = f"run_{(int(runs[-1][4:]) + 1 if runs else 1):03d}"
+        d = run_dir(profile, run)
+        tmp = d.with_name(run + ".tmp")
+        shutil.rmtree(tmp, ignore_errors=True)
+        tmp.mkdir(parents=True)
+        try:
+            build_manifest(profile, tmp / "manifest.jsonl")
+            pretrained = pretrained_path or PRETRAINED()
+            write_config(tmp / "config.yaml", pretrained_path=pretrained, manifest=d / "manifest.jsonl",
+                         save_path=d, num_iters=num_iters, save_interval=save_interval,
+                         learning_rate=learning_rate, r=r, alpha=alpha)
+        except BaseException:
+            shutil.rmtree(tmp, ignore_errors=True)
+            raise
+        storage.write_json(tmp / "run.json", {
+            "run": run, "profile": profile, "status": "running", "pid": None,
+            "num_iters": int(num_iters), "save_interval": int(save_interval),
+            "learning_rate": float(learning_rate), "r": int(r), "alpha": int(alpha),
+            "created_at": time.strftime("%Y-%m-%d %H:%M:%S")})
+        os.replace(tmp, d)
+        _launch(d)
+        return run
+
+
+def resume_run(profile: str, run: str) -> None:
+    with _START_LOCK:
+        if (runs := list_runs(profile)) and run != runs[-1]:
+            raise ValueError("Hanya run terakhir yang bisa dilanjutkan.")
+        info = run_info(profile, run)
+        if info["status"] == "finished":
+            raise ValueError(f"{run} sudah selesai — mulai run baru untuk melatih lagi.")
+        _refuse_if_busy()
+        if not (run_dir(profile, run) / "latest").is_dir():
+            raise ValueError(f"{run} belum punya checkpoint untuk dilanjutkan — mulai run baru.")
+        _launch(run_dir(profile, run))
+
+
+def stop_run(profile: str, run: str) -> None:
+    """SIGINT to the trainer itself: it saves the current step and exits 0. Its dataloader workers
+    are not signalled (they would print KeyboardInterrupt noise mid-save); the reaper kills them."""
+    meta = storage.read_json(run_dir(profile, run) / "run.json", {}) or {}
+    if meta.get("status") == "running" and _alive(meta.get("pid")):
+        os.kill(int(meta["pid"]), signal.SIGINT)

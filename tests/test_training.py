@@ -1,0 +1,167 @@
+import json
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+import pytest
+import yaml
+
+from balivoice import profiles, storage, training
+from helpers import make_wav
+
+FAKE = Path(__file__).with_name("fake_train.py")
+
+
+def _segments(n, dur):
+    return [{"id": i, "file": f"{i:04d}.wav", "start": 0.0, "end": dur, "duration": dur,
+             "asr_text": "", "text": f"kalimat {i}", "use": True} for i in range(1, n + 1)]
+
+
+@pytest.fixture
+def prof(tmp_root, tmp_path, monkeypatch):
+    monkeypatch.setattr(training, "TRAIN_CMD", lambda cfg: [sys.executable, str(FAKE), "--config_path", str(cfg)])
+    monkeypatch.setattr(training, "PRETRAINED", lambda: "/fake/VoxCPM2")
+    monkeypatch.setenv("FAKE_TRAIN_DELAY", "0.01")
+    profiles.create_profile("Bli_Made", make_wav(tmp_path / "src.wav", 5), "")
+    profiles.save_segments("Bli_Made", _segments(25, 9.0))
+    yield "Bli_Made"
+    if (act := training.active_run()):
+        training.stop_run(*act)
+        _wait(*act)
+
+
+def _wait(profile, run, until=lambda i: i["status"] != "running", timeout=15):
+    end = time.time() + timeout
+    while time.time() < end:
+        info = training.run_info(profile, run)
+        if until(info):
+            return info
+        time.sleep(0.05)
+    raise AssertionError(f"timeout: {training.run_info(profile, run)}")
+
+
+def test_manifest_rows_and_refusal(prof, tmp_path):
+    segs = _segments(27, 9.0)
+    segs[0]["use"] = False
+    segs[1]["text"] = ""
+    profiles.save_segments(prof, segs)
+    n = training.build_manifest(prof, tmp_path / "m.jsonl")
+    rows = [json.loads(l) for l in (tmp_path / "m.jsonl").read_text(encoding="utf-8").splitlines()]
+    assert n == len(rows) == 25
+    assert rows[0] == {"audio": str(profiles.segment_path(prof, segs[2])), "text": "kalimat 3", "duration": 9.0}
+    assert Path(rows[0]["audio"]).is_absolute()
+
+    profiles.save_segments(prof, _segments(10, 20.0))
+    with pytest.raises(ValueError, match="20 segmen"):
+        training.build_manifest(prof, tmp_path / "m.jsonl")
+    profiles.save_segments(prof, _segments(25, 5.0))
+    with pytest.raises(ValueError, match="3 menit"):
+        training.build_manifest(prof, tmp_path / "m.jsonl")
+
+
+def test_config_yaml_values(tmp_path):
+    training.write_config(tmp_path / "c.yaml", pretrained_path="/p", manifest=tmp_path / "m.jsonl",
+                          save_path=tmp_path / "run", num_iters=300, save_interval=50,
+                          learning_rate=2e-4, r=16, alpha=16)
+    c = yaml.safe_load((tmp_path / "c.yaml").read_text())
+    assert c["pretrained_path"] == "/p" and c["train_manifest"] == str(tmp_path / "m.jsonl")
+    assert c["save_path"] == str(tmp_path / "run")
+    assert c["num_iters"] == c["max_steps"] == 300 and c["save_interval"] == 50
+    assert c["learning_rate"] == 2e-4
+    assert c["lora"] == {"enable_lm": True, "enable_dit": True, "enable_proj": False,
+                         "r": 16, "alpha": 16, "dropout": 0.0}
+    for k, v in {"batch_size": 2, "grad_accum_steps": 8, "warmup_steps": 50, "max_batch_tokens": 8192,
+                 "num_workers": 2, "sample_rate": 16000, "out_sample_rate": 48000}.items():
+        assert c[k] == v, k
+
+
+def test_start_runs_to_finished_and_prunes(prof):
+    run = training.start_run(prof, num_iters=40, save_interval=20)
+    assert run == "run_001"
+    info = _wait(prof, run)
+    assert info["status"] == "finished" and info["step"] == 40 and info["num_iters"] == 40
+    assert info["last_loss"] == pytest.approx(1 / 40)
+    assert info["checkpoints"] == ["step_0000040", "step_0000020"]
+    assert training.checkpoints(prof) == ["run_001/step_0000040", "run_001/step_0000020"]
+    d = training.run_dir(prof, run)
+    assert (d / "step_0000040" / "optimizer.pth").exists()
+    assert not (d / "step_0000020" / "optimizer.pth").exists()
+    assert not (d / "step_0000020" / "scheduler.pth").exists()
+    assert (d / "latest" / "optimizer.pth").exists()
+    assert training.checkpoint_path(prof, "run_001/step_0000020") == d / "step_0000020"
+
+
+def test_stop_then_resume(prof, monkeypatch):
+    monkeypatch.setenv("FAKE_TRAIN_DELAY", "0.02")
+    run = training.start_run(prof, num_iters=300, save_interval=100)
+    _wait(prof, run, until=lambda i: i["step"] >= 120)
+    training.stop_run(prof, run)
+    info = _wait(prof, run)
+    assert info["status"] == "stopped"
+    stopped_at = json.loads((training.run_dir(prof, run) / "latest" / "training_state.json").read_text())["step"]
+    assert f"step_{stopped_at:07d}" in info["checkpoints"]
+    monkeypatch.setenv("FAKE_TRAIN_DELAY", "0.005")
+    training.resume_run(prof, run)
+    assert training.active_run() == (prof, run)
+    assert _wait(prof, run)["status"] == "finished"
+    with pytest.raises(ValueError, match="sudah selesai"):
+        training.resume_run(prof, run)
+
+
+def test_failed_process_status_and_tail(prof, monkeypatch):
+    monkeypatch.setenv("FAKE_TRAIN_FAIL", "1")
+    run = training.start_run(prof, num_iters=40, save_interval=20)
+    info = _wait(prof, run)
+    assert info["status"] == "failed"
+    assert any("CUDA out of memory" in line for line in info["log_tail"])
+
+
+def test_dead_pid_reads_as_stopped(prof):
+    run = training.start_run(prof, num_iters=40, save_interval=20)
+    _wait(prof, run)
+    dead = subprocess.Popen([sys.executable, "-c", "pass"])
+    dead.wait()
+    meta = storage.read_json(training.run_dir(prof, run) / "run.json")
+    storage.write_json(training.run_dir(prof, run) / "run.json", {**meta, "status": "running", "pid": dead.pid})
+    # Colab restarted mid-run: training_state is behind num_iters
+    (training.run_dir(prof, run) / "latest" / "training_state.json").write_text('{"step": 20}')
+    assert training.run_info(prof, run)["status"] == "stopped"
+    assert training.active_run() is None
+    training.resume_run(prof, run)
+    assert _wait(prof, run)["status"] == "finished"
+
+
+def test_second_start_refused_while_running(prof, tmp_path, monkeypatch):
+    monkeypatch.setenv("FAKE_TRAIN_DELAY", "0.05")
+    run = training.start_run(prof, num_iters=400, save_interval=100)
+    profiles.create_profile("Ni_Luh", make_wav(tmp_path / "b.wav", 5), "")
+    profiles.save_segments("Ni_Luh", _segments(25, 9.0))
+    with pytest.raises(ValueError, match="sedang berjalan"):
+        training.start_run("Ni_Luh")
+    with pytest.raises(ValueError, match="sedang berjalan"):
+        training.start_run(prof)
+    training.stop_run(prof, run)
+    assert _wait(prof, run)["status"] == "stopped"
+
+
+def test_new_run_numbering(prof):
+    assert training.list_runs(prof) == []
+    first = training.start_run(prof, num_iters=10, save_interval=5)
+    _wait(prof, first)
+    second = training.start_run(prof, num_iters=10, save_interval=5)
+    _wait(prof, second)
+    assert training.list_runs(prof) == ["run_001", "run_002"]
+    with pytest.raises(ValueError, match="run terakhir"):
+        training.resume_run(prof, "run_001")
+
+
+def test_manifest_is_snapshot_per_run(prof):
+    first = training.start_run(prof, num_iters=10, save_interval=5)
+    profiles.update_segment(prof, 1, text="teks dikoreksi")
+    _wait(prof, first)
+    old = (training.run_dir(prof, first) / "manifest.jsonl").read_text(encoding="utf-8")
+    assert "teks dikoreksi" not in old and "kalimat 1" in old
+    second = training.start_run(prof, num_iters=10, save_interval=5)
+    _wait(prof, second)
+    assert "teks dikoreksi" in (training.run_dir(prof, second) / "manifest.jsonl").read_text(encoding="utf-8")

@@ -1,5 +1,6 @@
 # Installed by scripts/setup_colab.sh on Google Colab (torch comes preinstalled there).
-voxcpm>=2.0.3
+voxcpm==2.0.3
+tensorboardX
 gradio>=6,<7
 silero-vad>=6
 soundfile
