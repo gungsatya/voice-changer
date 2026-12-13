@@ -51,6 +51,8 @@ def test_torchaudio_pinned_to_fairseq2_torch(tmp_path):
     subprocess.run(["bash", str(SCRIPT)], env={**env, "ASR_ENV": str(tmp_path / "fresh")}, capture_output=True, text=True)
     lines = [l for l in log.read_text().splitlines() if l.startswith("uv pip install")]
     assert lines and "torch==2.8.0" in lines[0] and "torchaudio==2.8.0" in lines[0]
+    # fairseq2 0.6 pins numpy~=1.23, but pyarrow 26 needs NumPy>=2 at import (seen on Colab).
+    assert "pyarrow==25.0.0" in lines[0]
 
 
 def test_broken_asr_env_fails_loudly(tmp_path):

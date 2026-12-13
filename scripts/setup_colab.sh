@@ -22,8 +22,9 @@ if ! asr_ok; then
   rm -rf "$ASR_ENV"  # a half-finished install from an earlier run is rebuilt from scratch
   uv venv "$ASR_ENV" --python 3.12
   # fairseq2n 0.6 pins torch==2.8.0, but torchaudio>=2.9 declares no torch pin, so the resolver would
-  # pick an ABI-incompatible torchaudio ("undefined symbol: torch_library_impl"). Pin the trio together.
-  uv pip install --python "$ASR_ENV/bin/python" "omnilingual-asr==0.2.0" "torch==2.8.0" "torchaudio==2.8.0"
+  # pick an ABI-incompatible torchaudio ("undefined symbol: torch_library_impl"). Likewise fairseq2 0.6
+  # pins numpy~=1.23 while pyarrow 26 needs NumPy>=2 at import. Verified: this set imports cleanly.
+  uv pip install --python "$ASR_ENV/bin/python" "omnilingual-asr==0.2.0" "torch==2.8.0" "torchaudio==2.8.0" "pyarrow==25.0.0"
 fi
 if ! asr_ok; then
   echo ">> GAGAL: lingkungan ASR terpasang tetapi tidak bisa diimpor. Detail:"
