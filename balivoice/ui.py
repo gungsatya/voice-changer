@@ -1,0 +1,394 @@
+"""BaliVoice Gradio UI (Bahasa Indonesia). Handlers are module-level so tests can call them."""
+
+from functools import wraps
+
+import gradio as gr
+
+from . import asr, profiles, projects, storage, tts
+
+PAGE = 10
+MIN_TRAIN_S = 5 * 60
+
+# Swappable in tests.
+ENGINE = tts.engine
+DETECT = None  # None -> Silero VAD
+TRANSCRIBE = asr.transcribe
+
+THEME = gr.themes.Base(
+    primary_hue=gr.themes.colors.teal,
+    neutral_hue=gr.themes.colors.stone,
+    font=[gr.themes.GoogleFont("Inter"), "ui-sans-serif", "system-ui", "sans-serif"],
+    radius_size=gr.themes.sizes.radius_md,
+)
+CSS = """
+.gradio-container { max-width: 1080px !important; margin: 0 auto !important; }
+#bv-header h1 { margin-bottom: 0; letter-spacing: -0.02em; }
+#bv-header p { color: var(--body-text-color-subdued); margin-top: 4px; }
+.bv-row { border-bottom: 1px solid var(--border-color-primary); padding: 6px 0; }
+.bv-idx { font-variant-numeric: tabular-nums; color: var(--body-text-color-subdued); }
+.bv-hint { color: var(--body-text-color-subdued); font-size: 0.92em; }
+"""
+
+CONSENT = (
+    "Gunakan hanya rekaman orang yang sudah **memberi izin** suaranya dikloning. "
+    "Lisensi VoxCPM melarang peniruan identitas, penipuan, dan disinformasi."
+)
+
+
+def _friendly(fn):
+    """Turn ValueError/RuntimeError into a visible gr.Error with the Indonesian message."""
+
+    @wraps(fn)
+    def inner(*args, **kwargs):
+        try:
+            return fn(*args, **kwargs)
+        except gr.Error:
+            raise
+        except (ValueError, RuntimeError) as e:
+            raise gr.Error(str(e)) from e
+
+    return inner
+
+
+def _need(value, what: str):
+    if not value:
+        raise ValueError(f"Pilih {what} terlebih dahulu.")
+    return value
+
+
+def _fmt_dur(seconds: float) -> str:
+    m, s = divmod(int(round(seconds)), 60)
+    return f"{m} mnt {s:02d} dtk"
+
+
+# ---------- summaries ----------
+def profile_summary(name) -> str:
+    if not name:
+        return "Pilih profil di atas, atau buat profil baru."
+    info = profiles.get_info(name)
+    segs = profiles.load_segments(name)
+    if not segs:
+        return f"**{name}** · rekaman {_fmt_dur(info.get('source_duration', 0))}. Langkah berikutnya: **Potong otomatis**."
+    used = profiles.used_duration(name)
+    with_text = sum(1 for s in segs if s["text"])
+    parts = [
+        f"**{name}** · {len(segs)} segmen · {with_text} bertranskrip · dipakai **{_fmt_dur(used)}**",
+    ]
+    if info["stage"] == "segmented":
+        parts.append("Langkah berikutnya: **Buat draf transkrip**, lalu koreksi teksnya di bawah.")
+    elif used < MIN_TRAIN_S:
+        parts.append("⚠️ Data yang dipakai kurang dari 5 menit — hasil pelatihan nanti bisa kurang baik.")
+    return "  \n".join(parts)
+
+
+def reference_view(name):
+    if not name:
+        return "", None
+    try:
+        path, text = profiles.get_reference(name)
+    except ValueError as e:
+        return f"<span class='bv-hint'>{e}</span>", None
+    return f"**Klip referensi** · {text}", str(path)
+
+
+def project_summary(name) -> str:
+    if not name:
+        return "Pilih proyek, atau buat proyek baru dari teks pidato."
+    p = projects.load_project(name)
+    st = [s["status"] for s in p["sentences"]]
+    return (
+        f"**{name}** · profil {p['profile']} · {len(st)} kalimat · "
+        f"{st.count('pending')} belum · {st.count('generated')} sudah · {st.count('ok')} OK"
+    )
+
+
+# ---------- profile handlers ----------
+@_friendly
+def h_create_profile(name, notes, upload):
+    meta = profiles.create_profile(name, upload, notes)
+    gr.Info(f"Profil '{meta['name']}' dibuat.")
+    return gr.update(choices=profiles.list_profiles(), value=meta["name"]), profile_summary(meta["name"])
+
+
+@_friendly
+def h_segment(name, tick, progress=gr.Progress()):
+    _need(name, "profil")
+    progress(0.1, desc="Mendeteksi suara dan memotong rekaman…")
+    segs = profiles.run_segmentation(name, detect=DETECT)
+    gr.Info(f"{len(segs)} segmen dibuat.")
+    return tick + 1, 0
+
+
+@_friendly
+def h_transcribe(name, tick, progress=gr.Progress()):
+    _need(name, "profil")
+    segs = profiles.load_segments(name)
+    if not segs:
+        raise ValueError("Potong rekaman terlebih dahulu.")
+    progress(0, desc="Memuat model ASR (unduhan pertama bisa beberapa menit)…")
+    texts = TRANSCRIBE(
+        [profiles.segment_path(name, s) for s in segs],
+        on_progress=lambda d, t: progress(d / max(t, 1), desc=f"Transkripsi {d}/{t}"),
+    )
+    profiles.apply_asr(name, {s["id"]: t for s, t in zip(segs, texts)})
+    if profiles.get_info(name).get("reference_id") is None and (ref := profiles.suggest_reference(name)):
+        profiles.set_reference(name, ref)
+    gr.Info("Draf transkrip selesai. Koreksi teksnya sebelum dipakai.")
+    return tick + 1
+
+
+@_friendly
+def h_save_text(name, seg_id, text):
+    profiles.update_segment(name, seg_id, text=text)
+
+
+@_friendly
+def h_set_use(name, seg_id, use):
+    profiles.update_segment(name, seg_id, use=use)
+
+
+@_friendly
+def h_set_ref(name, seg_id, tick):
+    profiles.set_reference(name, seg_id)
+    return tick + 1
+
+
+# ---------- project handlers ----------
+@_friendly
+def h_create_project(name, profile, text):
+    _need(profile, "profil suara")
+    p = projects.create_project(name, profile, text)
+    gr.Info(f"Proyek '{p['name']}' dibuat dengan {len(p['sentences'])} kalimat.")
+    return gr.update(choices=projects.list_projects(), value=p["name"]), project_summary(p["name"])
+
+
+@_friendly
+def h_generate_all(name, tick, progress=gr.Progress()):
+    _need(name, "proyek")
+    progress(0, desc="Memuat VoxCPM2 (unduhan pertama bisa beberapa menit)…")
+    n = projects.generate_missing(
+        name, ENGINE, on_progress=lambda d, t: progress(d / max(t, 1), desc=f"Kalimat {d}/{t}")
+    )
+    gr.Info(f"{n} kalimat di-generate." if n else "Semua kalimat sudah punya audio.")
+    return tick + 1
+
+
+@_friendly
+def h_regenerate(name, idx, tick):
+    projects.generate_sentence(name, idx, ENGINE, new_seed=True)
+    return tick + 1
+
+
+@_friendly
+def h_save_sentence(name, idx, text, tick):
+    before = next(s for s in projects.load_project(name)["sentences"] if s["idx"] == idx)["text"]
+    projects.update_sentence(name, idx, text=text)
+    return tick + 1 if " ".join(text.split()) != before else tick
+
+
+@_friendly
+def h_set_ok(name, idx, ok):
+    projects.update_sentence(name, idx, ok=ok)
+
+
+@_friendly
+def h_settings(name, cfg, steps):
+    if name:
+        projects.update_settings(name, cfg=cfg, steps=steps)
+
+
+@_friendly
+def h_merge(name, pause_s):
+    _need(name, "proyek")
+    path, not_ok = projects.merge(name, pause_s)
+    msg = f"Tersimpan di Drive: `{path}`"
+    if not_ok:
+        msg += f"  \n⚠️ {not_ok} kalimat belum ditandai OK."
+    return str(path), msg
+
+
+def h_project_settings(name):
+    if not name:
+        return 0.4, 2.0, 10
+    p = projects.load_project(name)
+    return p["pause_s"], p["cfg"], p["steps"]
+
+
+def _pager(page, total):
+    pages = max(1, -(-total // PAGE))
+    page = min(max(0, page), pages - 1)
+    return page, pages
+
+
+# ---------- layout ----------
+def build_app() -> gr.Blocks:
+    with gr.Blocks(title="BaliVoice") as demo:
+        seg_tick = gr.State(0)
+        seg_page = gr.State(0)
+        sen_tick = gr.State(0)
+        sen_page = gr.State(0)
+
+        with gr.Column(elem_id="bv-header"):
+            gr.Markdown("# BaliVoice\nKloning suara dan logat bahasa Bali dari rekaman pidato, lalu buat pidato baru dari teks.")
+        with gr.Row(equal_height=True):
+            profile_dd = gr.Dropdown(profiles.list_profiles(), value=None, label="Profil suara aktif", scale=3)
+            refresh_btn = gr.Button("Muat ulang", size="sm", scale=0, min_width=110)
+        with gr.Accordion("Profil baru", open=False):
+            with gr.Row():
+                new_name = gr.Textbox(label="Nama profil", placeholder="Bli_Made_Buleleng")
+                new_notes = gr.Textbox(label="Catatan logat/daerah (opsional)", placeholder="Logat Buleleng, pidato adat")
+            new_file = gr.File(label="Rekaman pidato (WAV/MP3/M4A)", file_types=["audio"], type="filepath")
+            new_btn = gr.Button("Buat profil", variant="primary")
+
+        with gr.Tabs():
+            # ---------------- 1 · Siapkan Data ----------------
+            with gr.Tab("1 · Siapkan Data"):
+                gr.Markdown(CONSENT, elem_classes="bv-hint")
+                prof_md = gr.Markdown(profile_summary(None))
+                with gr.Row():
+                    seg_btn = gr.Button("Potong otomatis")
+                    asr_btn = gr.Button("Buat draf transkrip")
+                with gr.Row(equal_height=True):
+                    ref_md = gr.Markdown()
+                    ref_audio = gr.Audio(label="Klip referensi", type="filepath", interactive=False)
+                gr.Markdown(
+                    "Koreksi teks setiap segmen persis seperti yang diucapkan. Perubahan tersimpan otomatis "
+                    "ke Drive saat kotak teks ditinggalkan. Hilangkan centang **Pakai** untuk segmen yang "
+                    "berisi tepuk tangan, musik, atau suara orang lain.",
+                    elem_classes="bv-hint",
+                )
+
+                @gr.render(inputs=[profile_dd, seg_page, seg_tick])
+                def segment_editor(name, page, _tick):
+                    if not name:
+                        return
+                    segs = profiles.load_segments(name)
+                    if not segs:
+                        gr.Markdown("Belum ada segmen.", elem_classes="bv-hint")
+                        return
+                    page, pages = _pager(page, len(segs))
+                    ref_id = profiles.get_info(name).get("reference_id")
+                    # No `key=` on purpose: keyed components keep their old browser value on re-render,
+                    # but the truth lives on Drive and must win after every re-render.
+                    for s in segs[page * PAGE:(page + 1) * PAGE]:
+                        sid = s["id"]
+                        with gr.Row(equal_height=True, elem_classes="bv-row"):
+                            star = " · referensi" if sid == ref_id else ""
+                            gr.Markdown(f"**{sid:03d}**  \n{s['duration']:.1f} dtk{star}", elem_classes="bv-idx", min_height=0)
+                            gr.Audio(str(profiles.segment_path(name, s)), type="filepath", interactive=False,
+                                     show_label=False, scale=3)
+                            txt = gr.Textbox(s["text"], show_label=False, lines=2, scale=5,
+                                             placeholder="(teks kosong — segmen tidak dipakai)", interactive=True)
+                            with gr.Column(scale=1, min_width=120):
+                                use = gr.Checkbox(s["use"], label="Pakai", interactive=True)
+                                ref = gr.Button("Jadikan referensi", size="sm")
+                        txt.blur(lambda t, sid=sid: h_save_text(name, sid, t), txt, None)
+                        use.input(lambda u, sid=sid: h_set_use(name, sid, u), use, None).then(
+                            profile_summary, profile_dd, prof_md)
+                        ref.click(lambda tk, sid=sid: h_set_ref(name, sid, tk), seg_tick, seg_tick)
+                    with gr.Row():
+                        prev_b = gr.Button("← Sebelumnya", size="sm", interactive=page > 0)
+                        gr.Markdown(f"Halaman {page + 1} dari {pages}", elem_classes="bv-hint")
+                        next_b = gr.Button("Berikutnya →", size="sm", interactive=page < pages - 1)
+                    prev_b.click(lambda: page - 1, None, seg_page)
+                    next_b.click(lambda: page + 1, None, seg_page)
+
+            # ---------------- 2 · Latih ----------------
+            with gr.Tab("2 · Latih"):
+                gr.Markdown("Pelatihan LoRA tersedia di Tahap 2.")
+
+            # ---------------- 3 · Buat Pidato ----------------
+            with gr.Tab("3 · Buat Pidato"):
+                with gr.Row(equal_height=True):
+                    project_dd = gr.Dropdown(projects.list_projects(), value=None, label="Proyek pidato", scale=3)
+                with gr.Accordion("Proyek baru", open=False):
+                    proj_name = gr.Textbox(label="Nama proyek", placeholder="Pidato_Odalan")
+                    proj_text = gr.Textbox(label="Teks pidato bahasa Bali", lines=10,
+                                           placeholder="Om Swastyastu. Ida dane sareng sami sane wangiang titiang…")
+                    gr.Markdown("Memakai **profil suara aktif** di atas. Teks dipecah otomatis per kalimat.",
+                                elem_classes="bv-hint")
+                    proj_btn = gr.Button("Buat proyek", variant="primary")
+                proj_md = gr.Markdown(project_summary(None))
+                gen_btn = gr.Button("Generate semua kalimat", variant="primary")
+
+                @gr.render(inputs=[project_dd, sen_page, sen_tick])
+                def sentence_list(name, page, _tick):
+                    if not name:
+                        return
+                    sents = projects.load_project(name)["sentences"]
+                    page, pages = _pager(page, len(sents))
+                    for s in sents[page * PAGE:(page + 1) * PAGE]:
+                        idx = s["idx"]
+                        path = projects.sentence_path(name, s)
+                        with gr.Row(equal_height=True, elem_classes="bv-row"):
+                            label = {"pending": "belum", "generated": "sudah", "ok": "OK"}[s["status"]]
+                            gr.Markdown(f"**{idx:03d}**  \n{label}", elem_classes="bv-idx", min_height=0)
+                            txt = gr.Textbox(s["text"], show_label=False, lines=2, scale=5, interactive=True)
+                            gr.Audio(str(path) if path and s["status"] != "pending" else None, type="filepath",
+                                     interactive=False, show_label=False, scale=3)
+                            with gr.Column(scale=1, min_width=110):
+                                ok = gr.Checkbox(s["status"] == "ok", label="OK",
+                                                 interactive=s["status"] != "pending")
+                                again = gr.Button("Ulang", size="sm")
+                        txt.blur(lambda t, tk, idx=idx: h_save_sentence(name, idx, t, tk), [txt, sen_tick], sen_tick)
+                        ok.input(lambda v, idx=idx: h_set_ok(name, idx, v), ok, None).then(
+                            project_summary, project_dd, proj_md)
+                        again.click(lambda tk, idx=idx: h_regenerate(name, idx, tk), sen_tick, sen_tick).then(
+                            project_summary, project_dd, proj_md)
+                    with gr.Row():
+                        prev_b = gr.Button("← Sebelumnya", size="sm", interactive=page > 0)
+                        gr.Markdown(f"Halaman {page + 1} dari {pages}", elem_classes="bv-hint")
+                        next_b = gr.Button("Berikutnya →", size="sm", interactive=page < pages - 1)
+                    prev_b.click(lambda: page - 1, None, sen_page)
+                    next_b.click(lambda: page + 1, None, sen_page)
+
+                with gr.Row(equal_height=True):
+                    pause = gr.Slider(0.0, 1.5, value=0.4, step=0.05, label="Jeda antarkalimat (detik)", scale=3)
+                    merge_btn = gr.Button("Gabungkan → WAV", variant="primary", scale=1)
+                final_audio = gr.Audio(label="Pidato final (48 kHz)", type="filepath", interactive=False)
+                merge_md = gr.Markdown()
+                with gr.Accordion("Pengaturan lanjutan", open=False):
+                    cfg = gr.Slider(1.0, 5.0, value=2.0, step=0.1, label="cfg_value",
+                                    info="Lebih tinggi = lebih patuh pada teks dan referensi; terlalu tinggi terdengar tegang.")
+                    steps = gr.Slider(5, 30, value=10, step=1, label="inference_timesteps",
+                                      info="Lebih banyak = sedikit lebih halus, tetapi lebih lambat.")
+
+        # ---------- wiring ----------
+        def on_profile(name):
+            return profile_summary(name), *reference_view(name), 0
+
+        def refresh_all(name, proj):
+            names, pnames = profiles.list_profiles(), projects.list_projects()
+            name = name if name in names else None
+            proj = proj if proj in pnames else None
+            return gr.update(choices=names, value=name), gr.update(choices=pnames, value=proj)
+
+        prof_outputs = [prof_md, ref_md, ref_audio, seg_page]
+        new_btn.click(h_create_profile, [new_name, new_notes, new_file], [profile_dd, prof_md])
+        profile_dd.change(on_profile, profile_dd, prof_outputs)
+        refresh_btn.click(refresh_all, [profile_dd, project_dd], [profile_dd, project_dd])
+        seg_btn.click(h_segment, [profile_dd, seg_tick], [seg_tick, seg_page]).then(on_profile, profile_dd, prof_outputs)
+        asr_btn.click(h_transcribe, [profile_dd, seg_tick], seg_tick).then(on_profile, profile_dd, prof_outputs)
+        seg_tick.change(lambda n: (profile_summary(n), *reference_view(n)), profile_dd, [prof_md, ref_md, ref_audio])
+
+        proj_btn.click(h_create_project, [proj_name, profile_dd, proj_text], [project_dd, proj_md])
+        project_dd.change(lambda n: (project_summary(n), 0, *h_project_settings(n), None, ""),
+                          project_dd, [proj_md, sen_page, pause, cfg, steps, final_audio, merge_md])
+        gen_btn.click(h_generate_all, [project_dd, sen_tick], sen_tick).then(project_summary, project_dd, proj_md)
+        merge_btn.click(h_merge, [project_dd, pause], [final_audio, merge_md])
+        cfg.release(h_settings, [project_dd, cfg, steps], None)
+        steps.release(h_settings, [project_dd, cfg, steps], None)
+
+        demo.load(refresh_all, [profile_dd, project_dd], [profile_dd, project_dd])
+    return demo
+
+
+def launch(share: bool = False, port: int = 7860):
+    storage.root().mkdir(parents=True, exist_ok=True)
+    build_app().queue(default_concurrency_limit=1).launch(
+        share=share,
+        server_port=port,
+        theme=THEME,
+        css=CSS,
+        allowed_paths=[str(storage.root())],
+    )
