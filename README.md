@@ -72,7 +72,7 @@ sedikit, model bisa mulai "menghafal" rekaman. Di langkah 3, centang **Pakai LoR
 checkpoint, lalu **Ulang** 2–3 kalimat yang sama untuk tiap checkpoint dan bandingkan. Matikan
 **Pakai LoRA** untuk mendengar hasil tanpa pelatihan sebagai pembanding.
 
-**Ruang Drive:** setiap checkpoint berisi bobot LoRA (ukurannya bergantung pada rank; cek di Drive setelah run pertama). File optimizer
+**Ruang Drive:** setiap checkpoint berisi bobot LoRA, sekitar 72 MB untuk rank 32 (diukur dengan VoxCPM2 sungguhan; rank 16 kira-kira setengahnya). File optimizer
 hanya disimpan di checkpoint terbaru dan di `latest/`, untuk melanjutkan. Hapus run yang tidak
 dipakai lewat **Kelola run → Hapus run** (dengan konfirmasi) bila ruang menipis. Proyek yang
 memakai checkpoint dari run itu otomatis pindah ke checkpoint terbaru yang tersisa.
@@ -147,6 +147,15 @@ Pengujian memakai model tiruan, jadi tidak butuh GPU. Struktur kode:
   disalin apa adanya karena versi di branch `main` VoxCPM tidak cocok dengan pip `voxcpm==2.0.3`.
 - `scripts/setup_colab.sh`: instalasi di Colab. Omnilingual ASR dipasang di virtualenv
   terpisah, `/content/asr-env`.
+
+**Yang sudah diuji dengan model VoxCPM2 sungguhan (di CPU, tanpa GPU):** generate dan kloning
+dari klip referensi; checkpoint LoRA yang ditulis oleh fungsi simpan skrip pelatihan dimuat
+oleh mesin generate (rank 32 terbaca dari `lora_config.json`), LoRA mati menghasilkan suara yang
+identik dengan model dasar, dan LoRA nyala lagi memberi hasil yang sama; alur proyek (generate,
+ulang dengan seed baru, gabungkan) berjalan dengan checkpoint itu. Skrip pelatihan menerima
+konfigurasi dan manifest dari aplikasi dan memasang lapisan LoRA, tetapi **langkah pelatihan
+sendiri hanya bisa berjalan di GPU CUDA** (autocast di skrip VoxCPM khusus CUDA), jadi pelatihan
+penuh baru teruji saat dijalankan di Colab.
 
 Untuk menjalankan lokal, set `BALIVOICE_ROOT` ke folder data, lalu jalankan
 `python -m balivoice --port 7860`. Tambahkan `--password …` (atau env `BALIVOICE_PASSWORD`) untuk
