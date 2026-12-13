@@ -1,0 +1,4 @@
+pytest
+numpy
+soundfile
+gradio>=6,<7
