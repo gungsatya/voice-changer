@@ -3,10 +3,13 @@
 import json
 import os
 import re
+import threading
 from pathlib import Path
 from typing import Any, Literal
 
 DEFAULT_ROOT = "/content/drive/MyDrive/BaliVoice"
+# Serializes read-modify-write of profile/project JSON between concurrent Gradio handlers.
+LOCK = threading.RLock()
 NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{1,63}$")
 
 

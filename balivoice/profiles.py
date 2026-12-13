@@ -31,9 +31,10 @@ def get_info(name: str) -> dict:
 
 
 def _update_info(name: str, **changes) -> dict:
-    meta = get_info(name)
-    meta.update(changes)
-    storage.write_json(_meta_path(name), meta)
+    with storage.LOCK:
+        meta = get_info(name)
+        meta.update(changes)
+        storage.write_json(_meta_path(name), meta)
     return meta
 
 
@@ -61,9 +62,17 @@ def create_profile(name: str, upload_path: Path, notes: str = "") -> dict:
     return meta
 
 
-def run_segmentation(name: str, detect=None) -> list[dict]:
+def run_segmentation(name: str, detect=None, force: bool = False) -> list[dict]:
     folder = storage.profile_dir(name)
     get_info(name)
+    old = load_segments(name)
+    if any(s["text"] for s in old):
+        if not force:
+            raise ValueError(
+                "Profil ini sudah punya transkrip. Memotong ulang akan menghapus semua teks yang sudah "
+                "dikoreksi — centang konfirmasi 'Potong ulang' bila memang ingin mengulang."
+            )
+        storage.write_json(folder / f"segments.backup-{datetime.now():%Y%m%d-%H%M%S}.json", old)
     raw = segmenter.segment_file(folder / "source.wav", folder / "segments", detect=detect)
     segs = [{**s, "asr_text": "", "text": "", "use": True} for s in raw]
     save_segments(name, segs)
@@ -84,6 +93,11 @@ def segment_path(name: str, seg: dict) -> Path:
 
 
 def update_segment(name: str, seg_id: int, *, text: str | None = None, use: bool | None = None) -> dict:
+    with storage.LOCK:
+        return _update_segment(name, seg_id, text=text, use=use)
+
+
+def _update_segment(name: str, seg_id: int, *, text: str | None, use: bool | None) -> dict:
     segs = load_segments(name)
     seg = next((s for s in segs if s["id"] == int(seg_id)), None)
     if seg is None:
@@ -101,6 +115,11 @@ def update_segment(name: str, seg_id: int, *, text: str | None = None, use: bool
 
 
 def apply_asr(name: str, texts: dict[int, str]) -> None:
+    with storage.LOCK:
+        _apply_asr(name, texts)
+
+
+def _apply_asr(name: str, texts: dict[int, str]) -> None:
     segs = load_segments(name)
     for s in segs:
         if s["id"] not in texts:

@@ -7,6 +7,9 @@ import gradio as gr
 from . import asr, profiles, projects, storage, tts
 
 PAGE = 10
+# All GPU/CPU-heavy jobs share one queue so ASR, VAD and TTS never run at the same time.
+# (default_concurrency_limit applies per listener, not globally.)
+GPU = {"concurrency_id": "gpu", "concurrency_limit": 1}
 MIN_TRAIN_S = 5 * 60
 
 # Swappable in tests.
@@ -111,10 +114,10 @@ def h_create_profile(name, notes, upload):
 
 
 @_friendly
-def h_segment(name, tick, progress=gr.Progress()):
+def h_segment(name, tick, force, progress=gr.Progress()):
     _need(name, "profil")
     progress(0.1, desc="Mendeteksi suara dan memotong rekaman…")
-    segs = profiles.run_segmentation(name, detect=DETECT)
+    segs = profiles.run_segmentation(name, detect=DETECT, force=bool(force))
     gr.Info(f"{len(segs)} segmen dibuat.")
     return tick + 1, 0
 
@@ -182,8 +185,8 @@ def h_regenerate(name, idx, tick):
 @_friendly
 def h_save_sentence(name, idx, text, tick):
     before = next(s for s in projects.load_project(name)["sentences"] if s["idx"] == idx)["text"]
-    projects.update_sentence(name, idx, text=text)
-    return tick + 1 if " ".join(text.split()) != before else tick
+    after = projects.update_sentence(name, idx, text=text)["text"]
+    return tick + 1 if after != before else tick
 
 
 @_friendly
@@ -245,9 +248,11 @@ def build_app() -> gr.Blocks:
             with gr.Tab("1 · Siapkan Data"):
                 gr.Markdown(CONSENT, elem_classes="bv-hint")
                 prof_md = gr.Markdown(profile_summary(None))
-                with gr.Row():
+                with gr.Row(equal_height=True):
                     seg_btn = gr.Button("Potong otomatis")
                     asr_btn = gr.Button("Buat draf transkrip")
+                reseg = gr.Checkbox(False, label="Potong ulang — hapus semua transkrip yang sudah dikoreksi "
+                                    "(cadangan disimpan di Drive)")
                 with gr.Row(equal_height=True):
                     ref_md = gr.Markdown()
                     ref_audio = gr.Audio(label="Klip referensi", type="filepath", interactive=False)
@@ -333,7 +338,8 @@ def build_app() -> gr.Blocks:
                         txt.blur(lambda t, tk, idx=idx: h_save_sentence(name, idx, t, tk), [txt, sen_tick], sen_tick)
                         ok.input(lambda v, idx=idx: h_set_ok(name, idx, v), ok, None).then(
                             project_summary, project_dd, proj_md)
-                        again.click(lambda tk, idx=idx: h_regenerate(name, idx, tk), sen_tick, sen_tick).then(
+                        again.click(lambda tk, idx=idx: h_regenerate(name, idx, tk), sen_tick, sen_tick,
+                                    **GPU).then(
                             project_summary, project_dd, proj_md)
                     with gr.Row():
                         prev_b = gr.Button("← Sebelumnya", size="sm", interactive=page > 0)
@@ -367,14 +373,15 @@ def build_app() -> gr.Blocks:
         new_btn.click(h_create_profile, [new_name, new_notes, new_file], [profile_dd, prof_md])
         profile_dd.change(on_profile, profile_dd, prof_outputs)
         refresh_btn.click(refresh_all, [profile_dd, project_dd], [profile_dd, project_dd])
-        seg_btn.click(h_segment, [profile_dd, seg_tick], [seg_tick, seg_page]).then(on_profile, profile_dd, prof_outputs)
-        asr_btn.click(h_transcribe, [profile_dd, seg_tick], seg_tick).then(on_profile, profile_dd, prof_outputs)
+        seg_btn.click(h_segment, [profile_dd, seg_tick, reseg], [seg_tick, seg_page], **GPU).then(
+            lambda n: (*on_profile(n), False), profile_dd, [*prof_outputs, reseg])
+        asr_btn.click(h_transcribe, [profile_dd, seg_tick], seg_tick, **GPU).then(on_profile, profile_dd, prof_outputs)
         seg_tick.change(lambda n: (profile_summary(n), *reference_view(n)), profile_dd, [prof_md, ref_md, ref_audio])
 
         proj_btn.click(h_create_project, [proj_name, profile_dd, proj_text], [project_dd, proj_md])
         project_dd.change(lambda n: (project_summary(n), 0, *h_project_settings(n), None, ""),
                           project_dd, [proj_md, sen_page, pause, cfg, steps, final_audio, merge_md])
-        gen_btn.click(h_generate_all, [project_dd, sen_tick], sen_tick).then(project_summary, project_dd, proj_md)
+        gen_btn.click(h_generate_all, [project_dd, sen_tick], sen_tick, **GPU).then(project_summary, project_dd, proj_md)
         merge_btn.click(h_merge, [project_dd, pause], [final_audio, merge_md])
         cfg.release(h_settings, [project_dd, cfg, steps], None)
         steps.release(h_settings, [project_dd, cfg, steps], None)

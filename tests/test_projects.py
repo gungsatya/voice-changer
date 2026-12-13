@@ -151,3 +151,37 @@ def test_tts_engine_with_fake_voxcpm(monkeypatch, tmp_path):
     assert sr == 48000 and kw["text"] == "Suksma" and kw["prompt_text"] == "Om"
     assert kw["prompt_wav_path"] == kw["reference_wav_path"] == str(tmp_path / "ref.wav")
     assert kw["cfg_value"] == 2.0 and kw["inference_timesteps"] == 10
+
+
+def test_concurrent_sentence_updates(proj):
+    import threading
+
+    eng = FakeEngine()
+    projects.generate_missing(proj, eng, on_progress=lambda d, t: None)
+    barrier = threading.Barrier(3)
+
+    def ok(i):
+        barrier.wait()
+        projects.update_sentence(proj, i, ok=True)
+
+    ts = [threading.Thread(target=ok, args=(i,)) for i in (1, 2, 3)]
+    [t.start() for t in ts]
+    [t.join() for t in ts]
+    assert [s["status"] for s in projects.load_project(proj)["sentences"]] == ["ok"] * 3
+
+
+def test_whitespace_only_edit_keeps_status(proj):
+    projects.generate_sentence(proj, 1, FakeEngine())
+    projects.update_sentence(proj, 1, ok=True)
+    s = projects.update_sentence(proj, 1, text="  Om   Swastyastu. ")
+    assert s["status"] == "ok"
+
+
+def test_text_edited_during_generation_stays_pending(proj):
+    class EditingEngine(FakeEngine):
+        def synthesize(self, *a, **k):
+            projects.update_sentence(proj, 1, text="Teks baru.")
+            return super().synthesize(*a, **k)
+
+    s = projects.generate_sentence(proj, 1, EditingEngine())
+    assert s["status"] == "pending" and s["text"] == "Teks baru."

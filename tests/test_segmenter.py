@@ -70,3 +70,13 @@ def test_segment_file_no_speech(tmp_path):
         assert "suara" in str(e)
     else:
         raise AssertionError("expected ValueError")
+
+
+def test_plan_does_not_merge_across_long_pauses():
+    segs = segmenter.plan_segments([(0.0, 4.0), (10.0, 14.0)], 20.0)
+    assert len(segs) == 2 and segs[0][1] < 5.0 and segs[1][0] > 9.0
+
+
+def test_plan_short_piece_after_long_pause_dropped_not_merged():
+    segs = segmenter.plan_segments([(0.0, 2.0), (10.0, 13.0)], 20.0)
+    assert all(e - s <= 4.0 for s, e in segs)

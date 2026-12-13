@@ -29,7 +29,7 @@ def test_build_app_constructs(fakes):
 def test_handlers_flow(fakes, tmp_path):
     dd, status = ui.h_create_profile("Bli_Made", "Buleleng", str(make_wav(tmp_path / "p.wav")))
     assert dd["value"] == "Bli_Made" and "Bli_Made" in dd["choices"]
-    ui.h_segment("Bli_Made", 0, progress=no_progress)
+    ui.h_segment("Bli_Made", 0, False, progress=no_progress)
     ui.h_transcribe("Bli_Made", 0, progress=no_progress)
     segs = profiles.load_segments("Bli_Made")
     assert segs[0]["text"].startswith("draf")
@@ -54,7 +54,7 @@ def test_handler_errors_are_gradio_errors(fakes):
     import gradio as gr
 
     with pytest.raises(gr.Error):
-        ui.h_segment(None, 0, progress=no_progress)
+        ui.h_segment(None, 0, False, progress=no_progress)
     with pytest.raises(gr.Error):
         ui.h_create_project("x1", None, "teks")
 
@@ -62,3 +62,22 @@ def test_handler_errors_are_gradio_errors(fakes):
 def test_summaries_without_selection(fakes):
     assert "Pilih" in ui.profile_summary(None)
     assert "Pilih" in ui.project_summary(None)
+
+
+def test_resegment_needs_confirmation(fakes, tmp_path):
+    import gradio as gr
+
+    ui.h_create_profile("P_two", "", str(make_wav(tmp_path / "p.wav")))
+    ui.h_segment("P_two", 0, False, progress=no_progress)
+    ui.h_transcribe("P_two", 0, progress=no_progress)
+    with pytest.raises(gr.Error, match="transkrip"):
+        ui.h_segment("P_two", 0, False, progress=no_progress)
+    ui.h_segment("P_two", 0, True, progress=no_progress)
+
+
+def test_gpu_listeners_share_one_queue(fakes):
+    demo = ui.build_app()
+    fns = {f.name: f for f in demo.fns.values()}
+    gpu = [f for name, f in fns.items() if name in ("h_segment", "h_transcribe", "h_generate_all")]
+    assert len(gpu) == 3
+    assert {f.concurrency_id for f in gpu} == {"gpu"} and all(f.concurrency_limit == 1 for f in gpu)

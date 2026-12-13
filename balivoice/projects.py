@@ -60,7 +60,16 @@ def _sentence(p: dict, idx: int) -> dict:
     return s
 
 
+def _norm(text: str) -> str:
+    return " ".join((text or "").split())
+
+
 def update_settings(name: str, *, cfg: float | None = None, steps: int | None = None) -> dict:
+    with storage.LOCK:
+        return _update_settings(name, cfg, steps)
+
+
+def _update_settings(name: str, cfg, steps) -> dict:
     p = load_project(name)
     if cfg is not None:
         p["cfg"] = float(cfg)
@@ -71,12 +80,17 @@ def update_settings(name: str, *, cfg: float | None = None, steps: int | None = 
 
 
 def update_sentence(name: str, idx: int, *, text: str | None = None, ok: bool | None = None) -> dict:
+    with storage.LOCK:
+        return _update_sentence(name, idx, text, ok)
+
+
+def _update_sentence(name: str, idx: int, text: str | None, ok: bool | None) -> dict:
     p = load_project(name)
     s = _sentence(p, idx)
-    if text is not None and text.strip() != s["text"]:
-        if not text.strip():
+    if text is not None and _norm(text) != s["text"]:
+        if not _norm(text):
             raise ValueError("Teks kalimat tidak boleh kosong.")
-        s["text"] = " ".join(text.split())
+        s["text"] = _norm(text)
         s["status"] = "pending"
     if ok is not None:
         if ok and not (s["file"] and s["status"] != "pending"):
@@ -98,14 +112,18 @@ def generate_sentence(name: str, idx: int, engine, new_seed: bool = True) -> dic
     seed = random.randint(0, 2**31 - 1) if new_seed or s["seed"] is None else s["seed"]
     while new_seed and seed == s["seed"]:
         seed = random.randint(0, 2**31 - 1)
-    wav, sr = engine.synthesize(s["text"], ref_wav, ref_text, seed=seed, cfg=p["cfg"], steps=p["steps"])
+    text = s["text"]
+    wav, sr = engine.synthesize(text, ref_wav, ref_text, seed=seed, cfg=p["cfg"], steps=p["steps"])
     rel = f"sentences/{s['idx']:04d}.wav"
     au.write_wav(storage.project_dir(name) / rel, wav, sr)
-    # re-read so edits made while generating (other sentences) are not lost
-    p = load_project(name)
-    s = _sentence(p, idx)
-    s.update(seed=seed, file=rel, status="generated")
-    _save(p)
+    with storage.LOCK:  # re-read so edits made while generating are not lost
+        p = load_project(name)
+        s = _sentence(p, idx)
+        if s["text"] == text:
+            s.update(seed=seed, file=rel, status="generated")
+        else:  # text changed mid-generation: this audio no longer matches it
+            s.update(file=rel, status="pending")
+        _save(p)
     return s
 
 
@@ -131,6 +149,8 @@ def merge(name: str, pause_s: float) -> tuple[Path, int]:
         clips.append(y)
     out = storage.project_dir(name) / "final.wav"
     au.write_wav(out, au.concat_with_pauses(clips, sr, pause_s=pause_s), sr)
-    p["pause_s"] = float(pause_s)
-    _save(p)
+    with storage.LOCK:
+        p = load_project(name)
+        p["pause_s"] = float(pause_s)
+        _save(p)
     return out, sum(1 for s in p["sentences"] if s["status"] != "ok")

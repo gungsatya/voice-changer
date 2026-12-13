@@ -99,3 +99,29 @@ def test_get_reference_errors_when_unused(prof):
     profiles.update_segment(prof, 1, use=False)
     with pytest.raises(ValueError, match="Klip referensi"):
         profiles.get_reference(prof)
+
+
+def test_concurrent_updates_lose_nothing(prof):
+    import threading
+
+    ids = [s["id"] for s in profiles.load_segments(prof)]
+    barrier = threading.Barrier(len(ids))
+
+    def edit(i):
+        barrier.wait()
+        profiles.update_segment(prof, i, text=f"teks {i}")
+
+    ts = [threading.Thread(target=edit, args=(i,)) for i in ids]
+    [t.start() for t in ts]
+    [t.join() for t in ts]
+    assert [s["text"] for s in profiles.load_segments(prof)] == [f"teks {i}" for i in ids]
+
+
+def test_resegment_refuses_when_transcripts_exist(prof):
+    profiles.update_segment(prof, 1, text="sudah dikoreksi")
+    with pytest.raises(ValueError, match="transkrip"):
+        profiles.run_segmentation(prof, detect=fake_detect)
+    assert profiles.load_segments(prof)[0]["text"] == "sudah dikoreksi"
+    profiles.run_segmentation(prof, detect=fake_detect, force=True)
+    assert profiles.load_segments(prof)[0]["text"] == ""
+    assert list(storage.profile_dir(prof).glob("segments.backup-*.json"))

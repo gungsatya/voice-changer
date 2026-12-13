@@ -11,6 +11,8 @@ from . import audio as au
 
 SR = 16000
 PAD_S = 0.2  # silence kept around each segment
+MAX_GAP_S = 1.0  # a longer pause always ends a segment
+FOLD_GAP_S = 2.0  # a too-short piece may join a neighbour only across a pause up to this
 Region = tuple[float, float]
 
 
@@ -59,7 +61,7 @@ def plan_segments(speech: list[Region], total_s: float, min_s: float = 3.0, max_
 
     groups: list[list[float]] = []
     for s, e in regions:
-        if groups and e - groups[-1][0] <= budget:
+        if groups and e - groups[-1][0] <= budget and s - groups[-1][1] <= MAX_GAP_S:
             groups[-1][1] = e
         else:
             groups.append([s, e])
@@ -71,9 +73,10 @@ def plan_segments(speech: list[Region], total_s: float, min_s: float = 3.0, max_
         for i, (s, e) in enumerate(groups):
             if e - s + 2 * PAD_S >= min_s:
                 continue
-            if i > 0 and e - groups[i - 1][0] <= budget:
+            if i > 0 and e - groups[i - 1][0] <= budget and s - groups[i - 1][1] <= FOLD_GAP_S:
                 groups[i - 1][1] = e
-            elif i + 1 < len(groups) and groups[i + 1][1] - s <= budget:
+            elif (i + 1 < len(groups) and groups[i + 1][1] - s <= budget
+                  and groups[i + 1][0] - e <= FOLD_GAP_S):
                 groups[i + 1][0] = s
             del groups[i]
             changed = True
