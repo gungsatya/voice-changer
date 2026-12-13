@@ -193,6 +193,7 @@ def _ckpt(profile, run, step, r=32):
     d = storage.profile_dir(profile) / "lora" / run / f"step_{step:07d}"
     d.mkdir(parents=True)
     (d / "lora_weights.safetensors").write_bytes(b"w")
+    (d / "training_state.json").write_text(json.dumps({"step": step}))
     (d / "lora_config.json").write_text(json.dumps({"base_model": "/x", "lora_config": {
         "enable_lm": True, "enable_dit": True, "enable_proj": False, "r": r, "alpha": r, "dropout": 0.0}}))
     return d

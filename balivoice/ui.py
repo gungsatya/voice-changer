@@ -1,5 +1,6 @@
 """BaliVoice Gradio UI (Bahasa Indonesia). Handlers are module-level so tests can call them."""
 
+import errno
 import time
 from functools import wraps
 
@@ -40,6 +41,18 @@ CONSENT = (
 )
 
 
+DRIVE_ERRNOS = {errno.ENOTCONN, errno.EIO, errno.ESTALE}
+
+
+def _is_drive_error(e: OSError) -> bool:
+    """Drive FUSE disconnects surface as ENOTCONN/EIO/ESTALE, or as any OSError on a path under the data root.
+    Other OSErrors (huggingface_hub HTTP errors, ConnectionResetError, missing ffmpeg) are not Drive's."""
+    if e.errno in DRIVE_ERRNOS:
+        return True
+    root = str(storage.root())
+    return any(isinstance(f, str) and f.startswith(root) for f in (e.filename, getattr(e, "filename2", None)))
+
+
 def _friendly(fn):
     """Turn ValueError/RuntimeError into a visible gr.Error with the Indonesian message."""
 
@@ -51,9 +64,13 @@ def _friendly(fn):
             raise
         except (ValueError, RuntimeError) as e:
             raise gr.Error(str(e)) from e
-        except OSError as e:  # Drive FUSE disconnects surface as OSError (e.g. errno 107)
-            raise gr.Error("Google Drive tidak bisa dibaca/ditulis — pastikan Drive masih terhubung "
-                           f"(jalankan ulang sel 2), lalu coba lagi. ({e.strerror or e})") from e
+        except OSError as e:
+            if _is_drive_error(e):
+                raise gr.Error("Google Drive tidak bisa dibaca/ditulis — koneksi Drive di Colab mungkin putus. "
+                               "Pilih Runtime → Restart session, lalu jalankan ulang semua sel. "
+                               f"({e.strerror or e})") from e
+            # network/Hugging Face download errors, a missing tool, …: say what happened, don't blame Drive
+            raise gr.Error(f"Gagal: {e}") from e
 
     return inner
 

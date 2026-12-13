@@ -29,7 +29,9 @@ dengan pengguna `bali` dan password itu.
 3. Alur yang ditunjukkan:
    - **1 · Siapkan Data:** segmen, transkrip hasil koreksi, klip referensi.
    - **2 · Latih:** tabel run, loss, dan checkpoint. Boleh mulai run singkat (100 iterasi) untuk
-     menunjukkan progres langsung, lalu **Hentikan**.
+     menunjukkan progres langsung, lalu **Hentikan**. Run singkat itu menjadi checkpoint terbaru, dan
+     proyek baru memakai checkpoint terbaru secara default — jadi setelah demo pelatihan, pilih
+     checkpoint run yang bagus di langkah 3, atau hapus run singkat lewat **Kelola run**.
    - **3 · Buat Pidato:** putar satu kalimat dengan **Pakai LoRA** aktif dan nonaktif sebagai
      perbandingan, tekan **Ulang** pada satu kalimat, lalu **Gabungkan → WAV**.
 4. Selesai demo: **Runtime → Disconnect and delete runtime** supaya compute unit tidak terus
@@ -110,7 +112,8 @@ Coba runtime A100, atau kecilkan **LoRA rank** di **Lanjutan**.
 | "GPU kehabisan memori" saat generate | Pelatihan atau proses lain masih memakai GPU. Hentikan pelatihan di langkah 2, atau **Runtime → Restart session** lalu jalankan sel 4. |
 | Pelatihan **gagal** dengan `CUDA out of memory` di log | L4 tidak cukup. Pakai A100, atau kecilkan **LoRA rank** (16 atau 8) di **Lanjutan**. |
 | Link `gradio.live` tidak bisa dibuka | Sesi Colab berhenti atau link sudah kedaluwarsa. Jalankan sel 4 lagi untuk link baru. |
-| "Google Drive tidak bisa dibaca/ditulis" | Koneksi Drive di Colab terputus. Jalankan ulang sel 2, lalu sel 4. |
+| "Google Drive tidak bisa dibaca/ditulis" | Koneksi Drive di Colab terputus. Pilih **Runtime → Restart session**, lalu **Run all** (Drive disambung ulang; data tetap aman). |
+| "Gagal: …" dengan pesan jaringan/HTTP saat generate atau Latih pertama | Unduhan model dari Hugging Face terganggu. Tunggu sebentar lalu coba lagi. |
 | Sesi Colab mati saat pelatihan | Jalankan notebook lagi, pilih profil, buka **2 · Latih**: run tampil **dihentikan**. Tekan **Lanjutkan run terakhir**; model dasar diunduh ulang bila perlu. |
 | "Pelatihan sedang berjalan — hentikan dulu" | Satu GPU dipakai bergantian: transkripsi, pemotongan, dan generate menunggu sampai pelatihan dihentikan atau selesai. |
 | Warning Colab "connected to a GPU runtime, but not utilizing the GPU" | Hanya pemberitahuan saat aplikasi menganggur; GPU dipakai saat transkripsi, generate, dan pelatihan. |

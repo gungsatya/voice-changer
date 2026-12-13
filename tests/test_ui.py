@@ -253,6 +253,28 @@ def test_drive_errors_are_friendly(fakes, monkeypatch):
         ui.h_save_text("Bli_Made", 1, "teks")
 
 
+def test_non_drive_oserrors_are_not_blamed_on_drive(fakes, monkeypatch):
+    # e.g. huggingface_hub HTTP/connection errors and a missing ffmpeg are all OSError subclasses
+    for err in (ConnectionResetError(104, "Connection reset by peer"),
+                FileNotFoundError(2, "No such file or directory", "ffmpeg")):
+        def broken(*a, err=err, **k):
+            raise err
+
+        monkeypatch.setattr(profiles, "update_segment", broken)
+        with pytest.raises(gr.Error) as e:
+            ui.h_save_text("Bli_Made", 1, "teks")
+        assert "Google Drive" not in str(e.value) and "Gagal" in str(e.value)
+
+
+def test_oserror_on_a_drive_path_is_a_drive_error(fakes, monkeypatch, tmp_root):
+    def broken(*a, **k):
+        raise PermissionError(13, "Permission denied", str(tmp_root / "profiles" / "x" / "segments.json"))
+
+    monkeypatch.setattr(profiles, "update_segment", broken)
+    with pytest.raises(gr.Error, match="Google Drive"):
+        ui.h_save_text("Bli_Made", 1, "teks")
+
+
 def test_project_summary_next_steps(trainable):
     ui.h_create_project("pidato1", trainable, "Om Swastyastu. Suksma.")
     md = ui.project_summary("pidato1")

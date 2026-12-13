@@ -57,8 +57,13 @@ def list_runs(profile: str) -> list[str]:
 
 
 def _steps(d: Path) -> list[int]:
-    return sorted((int(m.group(1)) for p in d.iterdir() if p.is_dir() and (m := STEP_RE.match(p.name))),
-                  reverse=True) if d.is_dir() else []
+    """Complete checkpoints, newest first. The trainer creates step_* before writing into it and writes
+    training_state.json last, so a folder without it is a save that was cut off (SIGKILL, VM death)."""
+    if not d.is_dir():
+        return []
+    return sorted((int(m.group(1)) for p in d.iterdir()
+                   if p.is_dir() and (m := STEP_RE.match(p.name)) and (p / "training_state.json").is_file()),
+                  reverse=True)
 
 
 def _usable_steps(d: Path) -> list[int]:

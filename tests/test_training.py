@@ -257,6 +257,7 @@ def test_saved_step_tolerates_partial_json(prof):
 def test_finished_from_step_folder_when_latest_missing(prof):
     d = _write_run(prof, num_iters=100, status="running")
     (d / "step_0000100").mkdir()
+    (d / "step_0000100" / "training_state.json").write_text('{"step": 100}')
     storage.write_json(d / "run.json", {**storage.read_json(d / "run.json"), "pid": 999999999})
     assert training.run_info(prof, "run_001")["status"] == "finished"
 
@@ -270,3 +271,19 @@ def test_delete_run_refused_while_running_then_ok(prof, monkeypatch):
     _wait(prof, run)
     training.delete_run(prof, run)
     assert training.list_runs(prof) == [] and not training.run_dir(prof, run).exists()
+
+
+def test_partial_final_checkpoint_is_not_finished(prof):
+    # the trainer mkdirs step_{num_iters} before writing; a VM death mid-save leaves it incomplete
+    d = _write_run(prof, num_iters=100, status="running")
+    for step in (50, 99):
+        (d / f"step_{step:07d}").mkdir()
+        (d / f"step_{step:07d}" / "training_state.json").write_text(json.dumps({"step": step}))
+    (d / "step_0000100").mkdir()
+    (d / "step_0000100" / "lora_weights.safetensors").write_bytes(b"half")
+    storage.write_json(d / "run.json", {**storage.read_json(d / "run.json"), "pid": 999999999})
+    info = training.run_info(prof, "run_001")
+    assert info["status"] == "stopped"
+    assert training.checkpoints(prof) == ["run_001/step_0000099", "run_001/step_0000050"]
+    training._prune(d, 100)
+    assert (d / "step_0000099").is_dir()  # the last complete checkpoint survives
